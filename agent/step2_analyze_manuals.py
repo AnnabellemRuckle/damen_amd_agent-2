@@ -508,8 +508,9 @@ def _extract_text_pdfplumber(filepath: str, progress=None,
             # Checked before each page's work, outside any try/except, so a stop
             # request takes effect within one page rather than being swallowed.
             _check_cancelled(cancel_event)
-            text = _extract_page_text_column_aware(page)
-            footnotes = _extract_page_footnotes(page)
+            # One extraction pass per page; the footnote scan reuses its words.
+            text, page_words = _extract_page_text_column_aware(page)
+            footnotes = _extract_page_footnotes(page, page_words)
             if footnotes:
                 text = text + "\n[FOOTNOTES]\n" + footnotes
             # Inject flowchart linearization when a flowchart was detected on this page.
@@ -599,63 +600,80 @@ def _extract_text_pdfplumber(filepath: str, progress=None,
     return "\n\n".join(pages_text), n_pages
 
 
-def _extract_page_text_column_aware(page) -> str:
-    """Extract text from a pdfplumber page with two-column layout correction.
+def _words_to_lines(word_list: list) -> str:
+    """Group extracted words back into visual lines, top-to-bottom, left-to-right."""
+    if not word_list:
+        return ""
+    sorted_words = sorted(word_list, key=lambda w: (round(w["top"] / 5) * 5, w["x0"]))
+    lines: list[str] = []
+    current_line: list[str] = []
+    current_y: float | None = None
+    for w in sorted_words:
+        y = round(w["top"] / 5) * 5
+        if current_y is None or y == current_y:
+            current_line.append(w["text"])
+            current_y = y
+        else:
+            if current_line:
+                lines.append(" ".join(current_line))
+            current_line = [w["text"]]
+            current_y = y
+    if current_line:
+        lines.append(" ".join(current_line))
+    return "\n".join(lines)
+
+
+def _extract_page_text_column_aware(page) -> tuple[str, list]:
+    """Extract a page's text, correcting two-column layouts. Returns (text, words).
 
     Detects two-column layouts by checking how many words land in the right half
     of the page. When >= 20% of words are in the right half, splits and sorts each
     column independently so the LLM receives a correct left→right reading order
     instead of the interleaved stream that pdfplumber normally produces.
+
+    The extracted words are returned so callers do not have to walk the page a
+    second time. Single-column pages used to extract_words() to test for columns,
+    discard the result, then call extract_text() — re-reading every character of
+    every page. Rebuilding the text from the words already in hand produces an
+    identical token stream and removes that second pass.
     """
     words = page.extract_words(x_tolerance=3, y_tolerance=3) or []
     if not words:
-        return page.extract_text(x_tolerance=2, y_tolerance=2) or ""
+        return (page.extract_text(x_tolerance=2, y_tolerance=2) or ""), []
 
     mid_x = page.width * 0.52
     left_words = [w for w in words if w["x0"] < mid_x]
     right_words = [w for w in words if w["x0"] >= mid_x]
 
     if len(right_words) < max(3, len(words) * 0.20):
-        return page.extract_text(x_tolerance=2, y_tolerance=2) or ""
+        return _words_to_lines(words), words
 
-    def words_to_lines(word_list: list) -> str:
-        if not word_list:
-            return ""
-        sorted_words = sorted(word_list, key=lambda w: (round(w["top"] / 5) * 5, w["x0"]))
-        lines: list[str] = []
-        current_line: list[str] = []
-        current_y: float | None = None
-        for w in sorted_words:
-            y = round(w["top"] / 5) * 5
-            if current_y is None or y == current_y:
-                current_line.append(w["text"])
-                current_y = y
-            else:
-                if current_line:
-                    lines.append(" ".join(current_line))
-                current_line = [w["text"]]
-                current_y = y
-        if current_line:
-            lines.append(" ".join(current_line))
-        return "\n".join(lines)
-
-    col1 = words_to_lines(left_words)
-    col2 = words_to_lines(right_words)
-    return col1 + "\n\n[COLUMN BREAK]\n\n" + col2
+    col1 = _words_to_lines(left_words)
+    col2 = _words_to_lines(right_words)
+    return (col1 + "\n\n[COLUMN BREAK]\n\n" + col2), words
 
 
-def _extract_page_footnotes(page) -> str:
+def _extract_page_footnotes(page, words: Optional[list] = None) -> str:
     """Return text from the bottom 8% of the page (footnote area).
 
     Supplier manuals frequently qualify PM intervals in footnotes (e.g.
     "¹ For tropical climates halve the interval"). Capturing these separately
     prevents them from being mixed into the main body text and ensures the
     LLM sees them as a distinct annotation block.
+
+    When the page's words have already been extracted, the footer is filtered
+    out of them by position. Cropping and re-extracting was a third full text
+    pass over every page — measured at roughly as much time as reading the page
+    in the first place.
     """
     try:
         footer_top = page.height * 0.92
-        footer_region = page.crop((0, footer_top, page.width, page.height))
-        text = (footer_region.extract_text() or "").strip()
+        if words:
+            footer_words = [w for w in words if w["top"] >= footer_top]
+            text = _words_to_lines(footer_words).strip()
+        else:
+            footer_region = page.crop((0, footer_top, page.width, page.height))
+            text = (footer_region.extract_text() or "").strip()
         if len(text) > 10:
             return text
     except Exception:
@@ -1055,8 +1073,32 @@ def _render_uncovered_table_pages(filepath: str, max_pages: int = 3) -> list[str
     return results
 
 
+def _open_pdf_for_figures(filepath: str):
+    """Open a PDF once so every section's figure extraction can share it.
+
+    Returns None when PyMuPDF is unavailable or the file is not a PDF; callers
+    pass the result straight through and the per-section helper falls back to
+    opening the file itself.
+    """
+    if not _HAVE_FITZ or not filepath.lower().endswith(".pdf"):
+        return None
+    try:
+        return _fitz.open(filepath)
+    except Exception as exc:
+        logger.debug("  Could not open PDF for figure extraction: %s", exc)
+        return None
+
+
+def _close_quietly(doc) -> None:
+    if doc is not None:
+        try:
+            doc.close()
+        except Exception:
+            pass
+
+
 def _extract_page_images_for_section(filepath: str, source_pages_str: str,
-                                      max_images: int = 3) -> list[dict]:
+                                     max_images: int = 3, doc=None) -> list[dict]:
     """Extract images from the PDF pages where a PM section was found.
 
     Strategy (per page):
@@ -1068,6 +1110,10 @@ def _extract_page_images_for_section(filepath: str, source_pages_str: str,
 
     Returns list of {"b64": base64_string, "ext": "jpeg"|"png"}.
     Falls back to an empty list if PyMuPDF is not installed or extraction fails.
+
+    `doc`: an already-open PyMuPDF document to reuse. This is called once per
+    extracted section, and re-opening an 89 MB PDF for each of them is real,
+    avoidable I/O.
     """
     if not _HAVE_FITZ or not source_pages_str:
         return []
@@ -1075,8 +1121,10 @@ def _extract_page_images_for_section(filepath: str, source_pages_str: str,
     if not page_indices:
         return []
     results: list[dict] = []
+    borrowed = doc is not None
     try:
-        doc = _fitz.open(filepath)
+        if doc is None:
+            doc = _fitz.open(filepath)
         for pg_idx in page_indices:
             if len(results) >= max_images or pg_idx >= len(doc):
                 break
@@ -1118,10 +1166,15 @@ def _extract_page_images_for_section(filepath: str, source_pages_str: str,
                         )
                 except Exception as px_exc:
                     logger.debug("  Pixmap render failed for page %d: %s", pg_idx + 1, px_exc)
-
-        doc.close()
     except Exception as exc:
         logger.debug("Section image extraction skipped: %s", exc)
+    finally:
+        # Only close a document we opened ourselves.
+        if doc is not None and not borrowed:
+            try:
+                doc.close()
+            except Exception:
+                pass
     return results
 
 
@@ -1589,6 +1642,71 @@ def _select_pages_by_numbers(full_text: str, page_numbers: list[str],
     return "\n\n".join(selected)
 
 
+_TRIAGE_CHUNK_CHARS = 18_000     # stays inside the 20k cap _call_triage applies
+
+
+def _split_triage_chunks(triage_text: str,
+                         chunk_chars: int = _TRIAGE_CHUNK_CHARS) -> list[str]:
+    """Split the page-header summary into chunks on page boundaries."""
+    blocks = [b for b in re.split(r"(?=\[PAGE \d+\])", triage_text) if b.strip()]
+    chunks: list[str] = []
+    current: list[str] = []
+    size = 0
+    for block in blocks:
+        if current and size + len(block) > chunk_chars:
+            chunks.append("\n".join(current))
+            current, size = [], 0
+        current.append(block)
+        size += len(block)
+    if current:
+        chunks.append("\n".join(current))
+    return chunks
+
+
+def _call_triage_all_pages(client, deployment: str, triage_text: str,
+                           max_chunks: int = 12) -> list[str]:
+    """Triage the WHOLE document, not just its first 20 000 characters.
+
+    _call_triage truncates its input, so on a large manual the mechanism meant to
+    locate the maintenance pages could only ever see the opening few per cent of
+    the document — measured at 64 of 1200 pages. Splitting the header summary and
+    triaging each chunk restores full coverage; chunks run concurrently so the
+    wall-clock cost is roughly one call.
+
+    When a document is so large that it exceeds max_chunks, the chunks with the
+    highest PM-keyword density are triaged first and the rest are reported as
+    skipped rather than silently ignored.
+    """
+    chunks = _split_triage_chunks(triage_text)
+    if len(chunks) <= 1:
+        return _call_triage(client, deployment, triage_text)
+
+    if len(chunks) > max_chunks:
+        def _pm_density(text: str) -> int:
+            words = text.lower().split()
+            return sum(1 for w in words if w in _PM_KEYWORDS)
+        ranked = sorted(range(len(chunks)), key=lambda i: -_pm_density(chunks[i]))
+        keep = sorted(ranked[:max_chunks])
+        logger.info(
+            "  Triage: %d chunks exceed the %d-chunk budget — triaging the %d "
+            "most maintenance-dense; %d chunk(s) skipped.",
+            len(chunks), max_chunks, len(keep), len(chunks) - len(keep),
+        )
+        chunks = [chunks[i] for i in keep]
+
+    pages: set[str] = set()
+    workers = max(1, min(CONFIG.max_workers, len(chunks)))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for result in pool.map(
+                lambda c: _call_triage(client, deployment, c), chunks):
+            pages.update(result or [])
+
+    ordered = sorted(pages, key=lambda p: int(p) if p.isdigit() else 0)
+    logger.info("  Triage: %d chunk(s) → %d PM page(s) identified",
+                len(chunks), len(ordered))
+    return ordered
+
+
 def _select_text_two_pass(full_text: str, client, deployment: str,
                            max_chars: int = 100_000) -> str:
     """Select text from a large manual using a two-pass strategy.
@@ -1599,7 +1717,7 @@ def _select_text_two_pass(full_text: str, client, deployment: str,
     Falls back to _smart_select_text if triage fails or returns nothing.
     """
     triage_text = _build_triage_text(full_text)
-    pm_pages = _call_triage(client, deployment, triage_text)
+    pm_pages = _call_triage_all_pages(client, deployment, triage_text)
 
     if pm_pages:
         selected = _select_pages_by_numbers(full_text, pm_pages, max_chars)
@@ -1937,22 +2055,68 @@ def _validate_job_dict(job: dict) -> list[str]:
     return errors
 
 
-def _build_correction_prompt(original_prompt: str, jobs: list[dict],
-                              all_errors: list[tuple[int, list[str]]]) -> str:
-    """Build a correction prompt that feeds validation errors back to the model."""
-    error_lines = []
+def _build_correction_prompt(jobs: list[dict],
+                             all_errors: list[tuple[int, list[str]]],
+                             manual_name: str = "") -> str:
+    """Build a compact correction prompt containing only the invalid jobs.
+
+    This used to prepend the entire original prompt — i.e. up to 100 000
+    characters of manual text — so fixing one mistyped field cost as much as the
+    whole extraction again. The validation errors are structural (missing key,
+    wrong type, too short), and each job carries its own `raw_excerpt`, so the
+    model has everything it needs to repair them without re-reading the manual.
+    """
+    blocks = []
     for job_idx, errs in all_errors:
-        job = jobs[job_idx] if job_idx < len(jobs) else {}
-        label = job.get("title") or job.get("component_tag") or f"job[{job_idx}]"
-        for err in errs:
-            error_lines.append(f"  - {label!r}: {err}")
+        job = jobs[job_idx] if 0 <= job_idx < len(jobs) else {}
+        payload = dict(job)
+        payload["job_index"] = job_idx
+        blocks.append(
+            f"--- job_index {job_idx} ---\n"
+            f"PROBLEMS: " + "; ".join(errs) + "\n"
+            f"CURRENT VALUE:\n{json.dumps(payload, ensure_ascii=False)[:4000]}"
+        )
 
     return (
-        f"{original_prompt}\n\n"
-        f"VALIDATION ERRORS — fix these and return the corrected JSON array:\n"
-        + "\n".join(error_lines)
-        + "\n\nReturn ONLY the corrected JSON array."
+        "Some extracted PM jobs failed validation"
+        + (f" for {manual_name}" if manual_name else "")
+        + ". Repair ONLY the jobs listed below, using the source text quoted in "
+        "each job's own 'raw_excerpt'. Do not invent new jobs and do not drop "
+        "any of these.\n\n"
+        + "\n\n".join(blocks)
+        + '\n\nReturn a JSON object: {"jobs": [ ... ]} containing exactly these '
+        'jobs, corrected, each keeping its "job_index" field so it can be '
+        "matched back."
     )
+
+
+def _merge_corrected_jobs(original: list[dict], corrected: list[dict],
+                          repaired_indices: list[int]) -> list[dict]:
+    """Splice repaired jobs back into the original list by job_index.
+
+    The retry response covers only the invalid jobs, so replacing the whole list
+    with it would discard every job that had validated correctly.
+    """
+    merged = list(original)
+    unmatched: list[dict] = []
+    for job in corrected:
+        idx = job.get("job_index")
+        if isinstance(idx, int) and 0 <= idx < len(merged):
+            job.pop("job_index", None)
+            merged[idx] = job
+        else:
+            unmatched.append(job)
+
+    # Model dropped the index: fall back to positional pairing with the jobs we
+    # asked it to repair, which is the order they were sent in.
+    if unmatched and len(unmatched) == len(repaired_indices):
+        for idx, job in zip(repaired_indices, unmatched):
+            job.pop("job_index", None)
+            merged[idx] = job
+    elif unmatched:
+        logger.warning("  Retry returned %d job(s) that could not be matched back",
+                       len(unmatched))
+    return merged
 
 
 def _coerce_job_list(data) -> list[dict]:
@@ -3572,36 +3736,81 @@ def _normalize_and_validate(section: "PMSection") -> Optional["PMSection"]:
     return section
 
 
-def _dedup_sections(sections: list["PMSection"]) -> list["PMSection"]:
-    """Remove duplicate jobs (same component + interval) within one manual's results.
+def _procedure_fingerprint(sec: "PMSection") -> set[str]:
+    """Content words identifying what a job actually does.
 
-    When two jobs share the same component_tag and interval, the one with more
-    tasks is kept (most complete procedure).  Ties go to the first occurrence.
+    Used to tell two jobs apart when they share a component and interval — the
+    words that carry meaning are the verbs and equipment nouns, not the filler.
     """
-    seen: dict[tuple[str, str], int] = {}   # fingerprint → index in result
+    text = " ".join([sec.title or "", sec.procedure_title or "", " ".join(sec.tasks[:4])])
+    words = re.findall(r"[a-z]{3,}", text.lower())
+    return {w for w in words if w not in _EN_MARKERS}
+
+
+def _same_procedure(a: "PMSection", b: "PMSection",
+                    title_threshold: float = 0.75,
+                    overlap_threshold: float = 0.6) -> bool:
+    """True when two jobs describe the same procedure, not merely the same
+    component at the same frequency.
+
+    A pump can legitimately have several distinct 250-hour jobs — inspect the
+    seals, replace the filter, clean the bowl. Treating component+interval alone
+    as the identity silently deleted all but one of them.
+    """
+    ta, tb = (a.title or a.section_title or "").lower().strip(), \
+             (b.title or b.section_title or "").lower().strip()
+    if ta and tb and difflib.SequenceMatcher(None, ta, tb).ratio() >= title_threshold:
+        return True
+
+    fa, fb = _procedure_fingerprint(a), _procedure_fingerprint(b)
+    if not fa or not fb:
+        return bool(ta and tb and ta == tb)
+    overlap = len(fa & fb) / min(len(fa), len(fb))
+    return overlap >= overlap_threshold
+
+
+def _dedup_sections(sections: list["PMSection"]) -> list["PMSection"]:
+    """Remove duplicate jobs within one manual's results.
+
+    Two jobs are duplicates only when they share a component AND an interval AND
+    describe the same procedure. The more complete version (more tasks) wins;
+    ties go to the first occurrence.
+
+    Keying on component+interval alone treated every job on the same equipment at
+    the same frequency as the same job, so a pump with a 250 h seal inspection,
+    a 250 h filter change and a 250 h bowl clean lost two of the three.
+    """
     result: list["PMSection"] = []
+    # (tag, interval) → indices in `result` sharing that component and frequency
+    buckets: dict[tuple[str, str], list[int]] = {}
 
     for sec in sections:
         key = (sec.component_tag.lower().strip(), sec.interval.lower().strip())
-        if key in seen:
-            existing_idx = seen[key]
-            existing = result[existing_idx]
-            if len(sec.tasks) > len(existing.tasks):
-                logger.info(
-                    "  Dedup: replaced '%s' @ %s (%d → %d tasks)",
-                    existing.title or existing.component_name,
-                    existing.interval, len(existing.tasks), len(sec.tasks),
-                )
-                result[existing_idx] = sec
-            else:
-                logger.info(
-                    "  Dedup: dropped duplicate '%s' @ %s (%d tasks; kept %d-task version)",
-                    sec.title or sec.component_name,
-                    sec.interval, len(sec.tasks), len(existing.tasks),
-                )
-        else:
-            seen[key] = len(result)
+        match_idx = None
+        for idx in buckets.get(key, []):
+            if _same_procedure(sec, result[idx]):
+                match_idx = idx
+                break
+
+        if match_idx is None:
+            buckets.setdefault(key, []).append(len(result))
             result.append(sec)
+            continue
+
+        existing = result[match_idx]
+        if len(sec.tasks) > len(existing.tasks):
+            logger.info(
+                "  Dedup: replaced '%s' @ %s (%d → %d tasks)",
+                existing.title or existing.component_name,
+                existing.interval, len(existing.tasks), len(sec.tasks),
+            )
+            result[match_idx] = sec
+        else:
+            logger.info(
+                "  Dedup: dropped duplicate '%s' @ %s (%d tasks; kept %d-task version)",
+                sec.title or sec.component_name,
+                sec.interval, len(sec.tasks), len(existing.tasks),
+            )
 
     return result
 
@@ -3856,18 +4065,24 @@ def extract_pm_sections_auto(
         ]
         if all_errors:
             logger.info(
-                "  Validation found %d job(s) with errors — retrying once with correction prompt",
-                len(all_errors),
+                "  Validation found %d of %d job(s) with errors — repairing those only",
+                len(all_errors), len(raw_data),
             )
-            correction_prompt = _build_correction_prompt(prompt, raw_data, all_errors)
+            repaired_indices = [i for i, _ in all_errors]
+            correction_prompt = _build_correction_prompt(
+                raw_data, all_errors, manual_name=filename)
             try:
                 retry_response = _cached_ai_call(
                     client, manual_path + ":retry", deploy, system, correction_prompt,
                     images_b64=None)
                 retry_data = _parse_claude_response(retry_response, filename + ":retry")
                 if retry_data:
-                    raw_data = retry_data
-                    logger.info("  Retry produced %d job(s)", len(raw_data))
+                    # Splice repairs back in; replacing the whole list would
+                    # discard every job that had validated correctly.
+                    raw_data = _merge_corrected_jobs(
+                        raw_data, retry_data, repaired_indices)
+                    logger.info("  Repaired %d job(s); %d total retained",
+                                len(retry_data), len(raw_data))
             except Exception as e:
                 logger.warning("  Retry call failed (%s) — using original response", e)
 
@@ -3884,6 +4099,9 @@ def extract_pm_sections_auto(
         manual_sections: list[PMSection] = []
         _manual_images_extracted = 0   # per-manual image count cap
         _MAX_IMAGES_PER_MANUAL = 6     # at most 6 pages worth of images per manual
+        # Open the PDF once and lend it to every section's figure extraction
+        # rather than re-opening the file for each job.
+        _fig_doc = _open_pdf_for_figures(manual_path)
         for i, item in enumerate(raw_data):
             try:
                 tag   = str(item.get("component_tag", "")).strip() or f"EQ-{i+1:02d}"
@@ -3975,7 +4193,8 @@ def extract_pm_sections_auto(
                     if section.source_pages and _manual_images_extracted < _MAX_IMAGES_PER_MANUAL:
                         imgs = _extract_page_images_for_section(
                             manual_path, section.source_pages,
-                            max_images=min(3, _MAX_IMAGES_PER_MANUAL - _manual_images_extracted))
+                            max_images=min(3, _MAX_IMAGES_PER_MANUAL - _manual_images_extracted),
+                            doc=_fig_doc)
                         section.figure_b64 = imgs
                         _manual_images_extracted += len(imgs)
 
@@ -3995,6 +4214,8 @@ def extract_pm_sections_auto(
                     manual_sections.append(section)
             except Exception as e:
                 logger.warning(f"  Could not parse PM item: {e} | item: {item}")
+
+        _close_quietly(_fig_doc)
 
         # Normalize fields and remove intra-manual duplicates
         normalized = [

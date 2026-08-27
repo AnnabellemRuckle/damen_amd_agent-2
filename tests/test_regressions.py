@@ -6,6 +6,7 @@ or a signal computed by the pipeline but never delivered to the reviewer.
 """
 
 import os
+import re
 import sys
 import tempfile
 
@@ -481,6 +482,206 @@ def test_unrelated_bad_request_still_propagates(_fake_openai_errors):
 
     with pytest.raises(_FakeBadRequest):
         s2._create_completion(_Client(), "dep", messages=[], temperature=0)
+
+
+# ── Deduplication must not delete distinct procedures ────────────────────────
+
+def _sec(tag, interval, title, tasks):
+    return s2.PMSection(
+        component_tag=tag, component_name="Separator", supplier="",
+        source_manual="m.pdf", section_title="", interval=interval,
+        tasks=tasks, safety_notes="", tools_required="",
+        estimated_duration="", raw_excerpt="", title=title)
+
+
+def test_dedup_keeps_distinct_jobs_at_the_same_interval():
+    """A pump can have several different 250-hour jobs. Keying dedup on
+    component+interval alone deleted all but one of them — silent data loss."""
+    sections = [
+        _sec("SEP-01", "Every 250 running hours", "Inspect Shaft Seals",
+             ["Stop the separator.", "Inspect the seals.", "Replace if worn."]),
+        _sec("SEP-01", "Every 250 running hours", "Replace Oil Filter Element",
+             ["Drain the oil.", "Replace the filter element."]),
+        _sec("SEP-01", "Every 250 running hours", "Clean Bowl Assembly",
+             ["Open the bowl.", "Clean the discs.", "Reassemble.", "Function test."]),
+    ]
+    kept = s2._dedup_sections(sections)
+    assert len(kept) == 3, f"distinct procedures were deleted: {[s.title for s in kept]}"
+    assert {s.title for s in kept} == {s.title for s in sections}
+
+
+def test_dedup_still_removes_genuine_duplicates():
+    """The more complete version of the same procedure wins."""
+    short = _sec("SEP-01", "1 Day(s)", "Drain Separator Manually",
+                 ["Unscrew the valve."])
+    full = _sec("SEP-01", "1 Day(s)", "Drain Separator Manually",
+                ["Unscrew the valve.", "Allow condensate to discharge.",
+                 "Re-tighten the valve."])
+    kept = s2._dedup_sections([short, full])
+    assert len(kept) == 1
+    assert len(kept[0].tasks) == 3, "kept the less complete duplicate"
+
+
+def test_dedup_matches_reworded_titles_for_the_same_procedure():
+    a = _sec("SEP-01", "1 Day(s)", "Drain Separator Manually",
+             ["Unscrew the valve.", "Allow condensate to discharge."])
+    b = _sec("SEP-01", "1 Day(s)", "Drain the Separator Manually",
+             ["Unscrew the valve.", "Allow condensate to discharge.",
+              "Re-tighten the valve."])
+    assert len(s2._dedup_sections([a, b])) == 1
+
+
+def test_dedup_does_not_merge_across_components_or_intervals():
+    jobs = [
+        _sec("SEP-01", "1 Day(s)", "Drain Separator", ["Unscrew the valve."]),
+        _sec("PMP-02", "1 Day(s)", "Drain Separator", ["Unscrew the valve."]),
+        _sec("SEP-01", "1 Year(s)", "Drain Separator", ["Unscrew the valve."]),
+    ]
+    assert len(s2._dedup_sections(jobs)) == 3
+
+
+# ── Single-pass page extraction ──────────────────────────────────────────────
+
+def _one_page_pdf(tmp_path, body_lines, footer_line=None):
+    fpdf = pytest.importorskip("fpdf")
+    doc = fpdf.FPDF()
+    # Auto page break would push a deliberately-low footer onto a second page.
+    doc.set_auto_page_break(auto=False)
+    doc.add_page()
+    doc.set_font("Helvetica", size=10)
+    for line in body_lines:
+        doc.cell(0, 5, line, new_x="LMARGIN", new_y="NEXT")
+    if footer_line:
+        doc.set_y(-15)          # inside the bottom 8% footer band
+        doc.cell(0, 5, footer_line, new_x="LMARGIN", new_y="NEXT")
+    path = tmp_path / "page.pdf"
+    doc.output(str(path))
+    return str(path)
+
+
+def test_page_text_and_words_come_from_one_extraction(tmp_path):
+    """The single-column path used to extract_words() to test for columns, throw
+    them away, then extract_text() — reading every character twice."""
+    import pdfplumber
+    path = _one_page_pdf(tmp_path, ["Inspect the separator seal every 250 hours."])
+    with pdfplumber.open(path) as pdf:
+        text, words = s2._extract_page_text_column_aware(pdf.pages[0])
+    assert "separator seal" in text
+    assert words, "words must be returned so callers need not re-extract"
+    assert all("top" in w and "x0" in w for w in words)
+
+
+def test_footnotes_are_still_captured_from_the_reused_words(tmp_path):
+    """Footnotes qualify PM intervals ('halve the interval in the tropics'), so
+    losing them while optimising would quietly change extracted schedules."""
+    import pdfplumber
+    footer = "1 For tropical climates halve the stated interval."
+    path = _one_page_pdf(tmp_path,
+                         ["Inspect the separator seal every 250 running hours."],
+                         footer_line=footer)
+    with pdfplumber.open(path) as pdf:
+        page = pdf.pages[0]
+        _, words = s2._extract_page_text_column_aware(page)
+        from_words = s2._extract_page_footnotes(page, words)
+        from_crop = s2._extract_page_footnotes(page, None)   # original behaviour
+    assert "tropical" in from_words, f"footnote lost: {from_words!r}"
+    assert from_words.split() == from_crop.split(), \
+        f"reused-words footer differs from the cropped one:\n{from_words!r}\n{from_crop!r}"
+
+
+# ── Triage must cover the whole manual ───────────────────────────────────────
+
+def _big_manual_text(pm_from_page=1100, n_pages=1200):
+    pages = []
+    for i in range(1, n_pages + 1):
+        if i >= pm_from_page:
+            body = ("Maintenance Schedule\nInspect the separator seals every 250 "
+                    "running hours. Replace the oil filter annually.\n") * 3
+        else:
+            body = "Technical Specification\nDimensions and performance data.\n" * 3
+        pages.append(f"[PAGE {i}]\n{body}")
+    return "\n".join(pages)
+
+
+def test_triage_chunks_cover_every_page():
+    """_call_triage truncates its input at 20k chars, so on a large manual the
+    mechanism meant to find the maintenance pages saw only the opening chapters."""
+    triage_text = s2._build_triage_text(_big_manual_text())
+    chunks = s2._split_triage_chunks(triage_text)
+    covered = sum(c.count("[PAGE ") for c in chunks)
+    assert covered == 1200, f"pages lost while chunking: {covered}"
+    assert all(len(c) <= 20_000 for c in chunks), "a chunk would still be truncated"
+
+
+def test_triage_finds_maintenance_content_at_the_end_of_a_manual(monkeypatch):
+    """A manual whose maintenance chapter sits in the back half used to yield
+    nothing at all, because triage never saw those pages."""
+    triage_text = s2._build_triage_text(_big_manual_text())
+
+    def _fake_triage(client, deployment, text):
+        # Stand-in for the model: report pages whose headers mention maintenance.
+        return [m for m in re.findall(r"\[PAGE (\d+)\]", text)
+                if "Maintenance Schedule" in text]
+
+    monkeypatch.setattr(s2, "_call_triage", _fake_triage)
+    pages = s2._call_triage_all_pages(None, "dep", triage_text)
+    late = [p for p in pages if int(p) >= 1100]
+    assert late, "maintenance pages at the end of the manual were still missed"
+
+
+def test_triage_chunk_budget_prefers_maintenance_dense_chunks(monkeypatch):
+    calls = []
+
+    def _fake_triage(client, deployment, text):
+        calls.append(text)
+        return re.findall(r"\[PAGE (\d+)\]", text)[:1]
+
+    monkeypatch.setattr(s2, "_call_triage", _fake_triage)
+    triage_text = s2._build_triage_text(_big_manual_text())
+    s2._call_triage_all_pages(None, "dep", triage_text, max_chunks=3)
+    assert len(calls) == 3, "chunk budget not honoured"
+    assert any("Maintenance Schedule" in c for c in calls), \
+        "budget spent entirely on specification pages"
+
+
+def test_single_chunk_documents_take_the_simple_path(monkeypatch):
+    seen = []
+    monkeypatch.setattr(s2, "_call_triage",
+                        lambda c, d, t: seen.append(t) or ["5"])
+    s2._call_triage_all_pages(None, "dep", "[PAGE 1]\nMaintenance\n")
+    assert len(seen) == 1
+
+
+# ── Validation retry must be cheap and must not drop valid jobs ──────────────
+
+def test_correction_prompt_does_not_resend_the_manual():
+    """The retry used to prepend the entire 100k-char prompt, so repairing one
+    mistyped field cost as much as the original extraction."""
+    jobs = [{"title": "Good job", "tasks": ["Open the valve."], "interval": "1 Day(s)"},
+            {"title": "Bad", "tasks": [], "interval": "1 Day(s)",
+             "raw_excerpt": "Drain the separator daily."}]
+    errors = [(1, ["field 'tasks' must have >= 1 items"])]
+    prompt = s2._build_correction_prompt(jobs, errors, manual_name="m.pdf")
+    assert len(prompt) < 5_000, f"correction prompt is {len(prompt)} chars"
+    assert "Drain the separator daily." in prompt, "job's own source excerpt missing"
+    assert "job_index" in prompt
+    assert "Good job" not in prompt, "valid jobs should not be resent"
+
+
+def test_retry_merges_repairs_without_dropping_valid_jobs():
+    """The retry response covers only the invalid jobs; replacing the whole list
+    with it would silently discard every job that had validated correctly."""
+    original = [{"title": "A"}, {"title": "B-broken"}, {"title": "C"}]
+    corrected = [{"job_index": 1, "title": "B-fixed"}]
+    merged = s2._merge_corrected_jobs(original, corrected, [1])
+    assert [j["title"] for j in merged] == ["A", "B-fixed", "C"]
+    assert "job_index" not in merged[1]
+
+
+def test_retry_merge_falls_back_to_position_when_index_is_missing():
+    original = [{"title": "A"}, {"title": "B-broken"}]
+    merged = s2._merge_corrected_jobs(original, [{"title": "B-fixed"}], [1])
+    assert [j["title"] for j in merged] == ["A", "B-fixed"]
 
 
 # ── Large manuals: cancellation, memory and progress ─────────────────────────
