@@ -191,10 +191,24 @@ def test_image_extraction_precision_summary():
         "within_api_limit": len(enhanced_img) < 1_500_000,
     }
 
-    section_images = _extract_page_images_for_section(SAMPLE_PDF, "1", max_images=3)
-    results["section_images_extracted"] = len(section_images)
+    # The sample manual is text-only, so a "figure" here can only come from
+    # rendering the whole page. That is now opt-in: pasting a picture of a
+    # supplier manual page into a Damen job plan is not a figure. Both modes are
+    # asserted so the switch keeps working in either direction.
+    from agent.config import CONFIG
+    _saved = CONFIG.embed_page_renders
+    try:
+        CONFIG.embed_page_renders = False
+        default_images = _extract_page_images_for_section(SAMPLE_PDF, "1", max_images=3)
+        CONFIG.embed_page_renders = True
+        opt_in_images = _extract_page_images_for_section(SAMPLE_PDF, "1", max_images=3)
+    finally:
+        CONFIG.embed_page_renders = _saved
+
+    results["section_images_default"] = len(default_images)
+    results["section_images_with_page_renders"] = len(opt_in_images)
     results["section_images_all_valid"] = all(
-        len(base64.b64decode(img["b64"])) > 5_000 for img in section_images
+        len(base64.b64decode(img["b64"])) > 5_000 for img in opt_in_images
     )
 
     doc.close()
@@ -207,6 +221,8 @@ def test_image_extraction_precision_summary():
     assert results["normal_is_jpeg"],   "Normal render must produce valid JPEG"
     assert results["enhanced_is_jpeg"], "Enhanced render must produce valid JPEG"
     assert results["within_api_limit"], "Images must be within the 1.5 MB API limit"
-    assert results["section_images_extracted"] >= 1, "Must extract at least 1 image from sample PDF"
-    if results["section_images_extracted"] > 0:
-        assert results["section_images_all_valid"], "All section images must be > 5 KB"
+    assert results["section_images_default"] == 0, \
+        "A text-only page must not contribute a whole-page render by default"
+    assert results["section_images_with_page_renders"] >= 1, \
+        "AMD_EMBED_PAGE_RENDERS=true must still render the page"
+    assert results["section_images_all_valid"], "All section images must be > 5 KB"

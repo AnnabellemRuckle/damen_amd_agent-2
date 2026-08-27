@@ -44,11 +44,24 @@ from agent.step2_analyze_manuals import (
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
 def _make_section_with_images(source_pages: str = "1") -> PMSection:
-    """Build a PMSection with figure_b64 populated from the real sample PDF."""
+    """Build a PMSection with figure_b64 populated from the real sample PDF.
+
+    The sample manual is text-only, so its only possible "figure" is a render of
+    the whole page — which is opt-in now that pasting a picture of a supplier
+    manual page into a job plan is not wanted by default. These tests are about
+    the figure *pipeline* (encoding, structure, embedding), so they opt in
+    deliberately; the default is asserted separately below.
+    """
     if not os.path.isfile(SAMPLE_PDF):
         pytest.skip(f"Sample PDF not found: {SAMPLE_PDF}")
 
-    figures = _extract_page_images_for_section(SAMPLE_PDF, source_pages, max_images=2)
+    from agent.config import CONFIG
+    _saved = CONFIG.embed_page_renders
+    CONFIG.embed_page_renders = True
+    try:
+        figures = _extract_page_images_for_section(SAMPLE_PDF, source_pages, max_images=2)
+    finally:
+        CONFIG.embed_page_renders = _saved
     sec = PMSection(
         component_tag="SEP-001",
         component_name="Fuel Oil Separator",
@@ -93,7 +106,21 @@ class TestExtractionToSection:
         sec = _make_section_with_images("1")
         assert isinstance(sec.figure_b64, list), "figure_b64 must be a list"
         assert len(sec.figure_b64) >= 1, (
-            "Expected at least 1 image for page 1 of the sample PDF"
+            "Expected at least 1 image for page 1 of the sample PDF "
+            "when page rendering is enabled"
+        )
+
+    def test_text_only_page_yields_no_figure_by_default(self):
+        """The default must not paste a render of the manual page into the plan."""
+        from agent.config import CONFIG
+        saved = CONFIG.embed_page_renders
+        CONFIG.embed_page_renders = False
+        try:
+            figures = _extract_page_images_for_section(SAMPLE_PDF, "1", max_images=2)
+        finally:
+            CONFIG.embed_page_renders = saved
+        assert figures == [], (
+            "A text-only page contributed a whole-page render by default"
         )
 
     def test_figure_b64_has_correct_structure(self):
@@ -395,8 +422,15 @@ def test_image_pipeline_precision_summary():
     results["jpeg_dimensions"] = dims
     results["stage2_ok"] = results["is_jpeg"] and dims is not None and dims[0] > 50
 
-    # Stage 3: determinism
-    figs2 = _extract_page_images_for_section(SAMPLE_PDF, "1", max_images=1)
+    # Stage 3: determinism — re-extract under the same settings stage 1 used,
+    # otherwise this compares a rendered page against nothing.
+    from agent.config import CONFIG
+    _saved = CONFIG.embed_page_renders
+    CONFIG.embed_page_renders = True
+    try:
+        figs2 = _extract_page_images_for_section(SAMPLE_PDF, "1", max_images=1)
+    finally:
+        CONFIG.embed_page_renders = _saved
     raw2 = base64.b64decode(figs2[0]["b64"]) if figs2 else b""
     results["deterministic"] = first_raw == raw2
     results["stage3_ok"] = results["deterministic"]

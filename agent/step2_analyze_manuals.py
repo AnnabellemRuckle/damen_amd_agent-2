@@ -252,6 +252,41 @@ def _create_completion(client, deployment: str, **kwargs):
         return client.chat.completions.create(model=deployment, **kwargs)
 
 
+# Roughly 4 characters per token for English technical prose. Only used for
+# up-front estimates shown to the user; billing always uses the reported usage.
+_CHARS_PER_TOKEN = 4
+# Measured size of the system prompt (rules + guidelines + examples) that is
+# resent with every extraction call. Recomputed lazily so config changes apply.
+_SYSTEM_PROMPT_TOKENS_CACHE: dict[str, int] = {}
+
+
+def _system_prompt_tokens() -> int:
+    """Approximate token cost of the system prompt sent with every call."""
+    if "n" not in _SYSTEM_PROMPT_TOKENS_CACHE:
+        try:
+            size = len(SYSTEM_PROMPT_AUTO) + len(get_guidelines_prompt()) + 400
+        except Exception:
+            size = len(SYSTEM_PROMPT_AUTO) + 400
+        _SYSTEM_PROMPT_TOKENS_CACHE["n"] = size // _CHARS_PER_TOKEN
+    return _SYSTEM_PROMPT_TOKENS_CACHE["n"]
+
+
+def _estimate_extraction_cost(chunks: list[str]) -> str:
+    """Human-readable estimate of what the extraction passes will cost.
+
+    The system prompt is resent with every pass, so multi-pass extraction costs
+    noticeably more than its extra text alone suggests. Showing the figure before
+    the spend happens is the point.
+    """
+    sys_tokens = _system_prompt_tokens()
+    in_tokens = sum(sys_tokens + len(c) // _CHARS_PER_TOKEN for c in chunks)
+    # Output is small relative to input for this task; assume a full response.
+    out_tokens = len(chunks) * min(CONFIG.max_completion_tokens, 4000)
+    usd = (in_tokens / 1000 * USAGE.price_input_per_1k
+           + out_tokens / 1000 * USAGE.price_output_per_1k)
+    return f"~{in_tokens:,} input tokens, est. ${usd:.2f}"
+
+
 def _record_usage(response) -> None:
     """Add one API response's token usage to the module tracker.
 
@@ -1114,8 +1149,12 @@ def _extract_page_images_for_section(filepath: str, source_pages_str: str,
     `doc`: an already-open PyMuPDF document to reuse. This is called once per
     extracted section, and re-opening an 89 MB PDF for each of them is real,
     avoidable I/O.
+
+    Pass 2 is disabled unless AMD_EMBED_PAGE_RENDERS is set: a whole-page render
+    is not a figure, and embedding one drops a screenshot of a supplier manual
+    page into the generated job plan.
     """
-    if not _HAVE_FITZ or not source_pages_str:
+    if not _HAVE_FITZ or not source_pages_str or not CONFIG.embed_figures:
         return []
     page_indices = _parse_source_pages(source_pages_str)
     if not page_indices:
@@ -1149,10 +1188,11 @@ def _extract_page_images_for_section(filepath: str, source_pages_str: str,
                 except Exception:
                     pass
 
-            # Pass 2: render page as bitmap when no embedded images were found.
-            # Captures vector diagrams that get_images() returns nothing for.
-            # Enhanced rendering is used for scanned pages.
-            if not page_added and len(results) < max_images:
+            # Pass 2: render the page as a bitmap when no embedded images were
+            # found. This captures vector diagrams, but it also captures the
+            # whole page — text, headers and all — so it is opt-in.
+            if (not page_added and len(results) < max_images
+                    and CONFIG.embed_page_renders):
                 try:
                     img_bytes = _render_page_pixmap(page, is_scanned=scanned)
                     # Accept rendered pages between 5 KB and 1.5 MB
@@ -1664,7 +1704,7 @@ def _split_triage_chunks(triage_text: str,
 
 
 def _call_triage_all_pages(client, deployment: str, triage_text: str,
-                           max_chunks: int = 12) -> list[str]:
+                           max_chunks: Optional[int] = None) -> list[str]:
     """Triage the WHOLE document, not just its first 20 000 characters.
 
     _call_triage truncates its input, so on a large manual the mechanism meant to
@@ -1677,14 +1717,29 @@ def _call_triage_all_pages(client, deployment: str, triage_text: str,
     highest PM-keyword density are triaged first and the rest are reported as
     skipped rather than silently ignored.
     """
+    if max_chunks is None:
+        max_chunks = CONFIG.max_triage_chunks
     chunks = _split_triage_chunks(triage_text)
     if len(chunks) <= 1:
         return _call_triage(client, deployment, triage_text)
 
+    # Free pre-filter: a stretch of pages whose headings contain no maintenance
+    # vocabulary at all — parts lists, dimension tables, wiring schedules — will
+    # not yield PM procedures, so there is no reason to pay a model to say so.
+    def _pm_density(text: str) -> int:
+        words = text.lower().split()
+        return sum(1 for w in words if w in _PM_KEYWORDS)
+
+    dense = [c for c in chunks if _pm_density(c) > 0]
+    if dense and len(dense) < len(chunks):
+        logger.info(
+            "  Triage: %d of %d chunk(s) contain no maintenance vocabulary — "
+            "skipped locally, saving %d model call(s)",
+            len(chunks) - len(dense), len(chunks), len(chunks) - len(dense),
+        )
+        chunks = dense
+
     if len(chunks) > max_chunks:
-        def _pm_density(text: str) -> int:
-            words = text.lower().split()
-            return sum(1 for w in words if w in _PM_KEYWORDS)
         ranked = sorted(range(len(chunks)), key=lambda i: -_pm_density(chunks[i]))
         keep = sorted(ranked[:max_chunks])
         logger.info(
@@ -1705,6 +1760,98 @@ def _call_triage_all_pages(client, deployment: str, triage_text: str,
     logger.info("  Triage: %d chunk(s) → %d PM page(s) identified",
                 len(chunks), len(ordered))
     return ordered
+
+
+def _page_blocks(full_text: str) -> list[tuple[str, str]]:
+    """Split source text into (page_number, block) pairs in document order."""
+    out: list[tuple[str, str]] = []
+    for block in re.split(r"(?=\[PAGE \d+\])", full_text):
+        if not block.strip():
+            continue
+        m = re.match(r"\[PAGE (\d+)\]", block.strip())
+        out.append((m.group(1) if m else "", block))
+    return out
+
+
+def _pack_pages_into_chunks(blocks: list[tuple[str, str]],
+                            max_chars: int) -> list[str]:
+    """Pack page blocks into chunks that each stay within the per-call budget."""
+    chunks: list[str] = []
+    current: list[str] = []
+    size = 0
+    for _, block in blocks:
+        # A single page larger than the budget still has to go somewhere.
+        if current and size + len(block) > max_chars:
+            chunks.append("\n\n".join(current))
+            current, size = [], 0
+        current.append(block)
+        size += len(block)
+    if current:
+        chunks.append("\n\n".join(current))
+    return chunks
+
+
+def _select_text_chunks(full_text: str, client, deployment: str,
+                        max_chars: int = 100_000,
+                        max_chunks: Optional[int] = None) -> list[str]:
+    """Return the text passes to extract from, in document order.
+
+    A manual that fits the per-call budget yields exactly one chunk, so small
+    documents cost precisely what they cost before.
+
+    A larger manual previously had everything beyond the first ~100k characters
+    of selected text silently discarded. Its maintenance pages are now spread
+    across up to `max_chunks` passes instead. That is a real multiplier on spend,
+    so the cap is hard, the choice is logged, and when there is more PM content
+    than budget the densest pages win rather than merely the earliest.
+    """
+    if max_chunks is None:
+        max_chunks = CONFIG.max_extraction_chunks
+    max_chunks = max(1, max_chunks)
+
+    if len(full_text) <= max_chars:
+        return [full_text]
+
+    pm_pages = _call_triage_all_pages(client, deployment, _build_triage_text(full_text))
+    if not pm_pages:
+        logger.info("  Two-pass triage returned no pages — falling back to keyword scoring")
+        return [_smart_select_text(full_text, max_chars)]
+
+    wanted = set(pm_pages)
+    blocks = _page_blocks(full_text)
+    # Always keep the opening pages: they carry the TOC and equipment identity.
+    selected = [(n, b) for i, (n, b) in enumerate(blocks) if i < 3 or n in wanted]
+
+    chunks = _pack_pages_into_chunks(selected, max_chars)
+    total_chunks = len(chunks)
+
+    if total_chunks == 1:
+        logger.info("  Two-pass: %d PM page(s) fit in a single pass (%d chars)",
+                    len(pm_pages), len(chunks[0]))
+        return chunks
+
+    if total_chunks > max_chunks:
+        def _density(text: str) -> int:
+            words = text.lower().split()
+            return sum(1 for w in words if w in _PM_KEYWORDS)
+        ranked = sorted(range(total_chunks), key=lambda i: -_density(chunks[i]))
+        keep = sorted(ranked[:max_chunks])
+        dropped = total_chunks - len(keep)
+        logger.warning(
+            "  Cost cap: %d PM page(s) need %d extraction pass(es) but the limit "
+            "is %d. Extracting the %d most maintenance-dense pass(es); %d pass(es) "
+            "(~%d pages) NOT extracted. Raise AMD_MAX_EXTRACTION_CHUNKS to cover "
+            "the whole manual at proportionally higher cost.",
+            len(pm_pages), total_chunks, max_chunks, len(keep), dropped,
+            sum(chunks[i].count("[PAGE ") for i in range(total_chunks) if i not in keep),
+        )
+        chunks = [chunks[i] for i in keep]
+
+    logger.info(
+        "  Two-pass: %d PM page(s) → %d extraction pass(es), %s chars total",
+        len(pm_pages), len(chunks), f"{sum(len(c) for c in chunks):,}",
+    )
+    return chunks
 
 
 def _select_text_two_pass(full_text: str, client, deployment: str,
@@ -3245,18 +3392,18 @@ def _run_coherence_check(section: "PMSection", client, deployment: str) -> "PMSe
     if not section.tasks or len(section.tasks) < 2:
         return section
 
-    all_issues: list[dict] = []
+    user_msg = json.dumps({
+        "component": section.component_name,
+        "steps": section.tasks,
+    })
 
-    for agent_system in (_STRUCTURAL_AGENT_SYSTEM, _LOGICAL_AGENT_SYSTEM):
+    def _run_agent(agent_system: str) -> list[dict]:
         try:
             resp = _create_completion(
                 client, deployment,
                 messages=[
                     {"role": "system", "content": agent_system},
-                    {"role": "user", "content": json.dumps({
-                        "component": section.component_name,
-                        "steps": section.tasks,
-                    })},
+                    {"role": "user", "content": user_msg},
                 ],
                 response_format={"type": "json_object"},
                 max_completion_tokens=300,
@@ -3264,9 +3411,19 @@ def _run_coherence_check(section: "PMSection", client, deployment: str) -> "PMSe
             )
             data = json.loads(resp.choices[0].message.content or "{}")
             _record_usage(resp)
-            all_issues.extend(data.get("issues", []))
+            issues = data.get("issues", [])
+            return issues if isinstance(issues, list) else []
         except Exception as exc:
             logger.debug("  Coherence agent call failed: %s", exc)
+            return []
+
+    # The structural and logical agents are independent; running them back to
+    # back doubled the wall-clock cost of every coherence check for no reason.
+    all_issues: list[dict] = []
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        for issues in pool.map(_run_agent,
+                               (_STRUCTURAL_AGENT_SYSTEM, _LOGICAL_AGENT_SYSTEM)):
+            all_issues.extend(issues)
 
     if not all_issues:
         return section
@@ -3985,14 +4142,21 @@ def extract_pm_sections_auto(
                 except Exception as e:
                     logger.warning("  Translation failed: %s — proceeding with original text", e)
 
-        # Select text first so we know which pages contain PM content
+        # Select text first so we know which pages contain PM content. A manual
+        # too large for one call is split into several passes rather than having
+        # its later chapters discarded; small manuals still produce one chunk.
         if len(manual.full_text) > 100_000:
-            _push(f"Scanning {filename} for maintenance sections (two-pass)…")
-            logger.info("  Manual exceeds 100k chars — running two-pass triage...")
-            selected_text = _select_text_two_pass(manual.full_text, client, deploy)
+            _push(f"Scanning {filename} for maintenance sections…")
+            logger.info("  Manual exceeds 100k chars — running triage...")
+            text_chunks = _select_text_chunks(manual.full_text, client, deploy)
         else:
-            selected_text = _smart_select_text(manual.full_text)
-        logger.info("  Selected %d chars for AI analysis", len(selected_text))
+            text_chunks = [_smart_select_text(manual.full_text)]
+        selected_text = text_chunks[0]
+        logger.info("  Selected %d chars across %d pass(es) for AI analysis",
+                    sum(len(c) for c in text_chunks), len(text_chunks))
+        if len(text_chunks) > 1:
+            _push(f"{filename}: {len(text_chunks)} extraction passes needed "
+                  f"({_estimate_extraction_cost(text_chunks)})")
 
         # Extract vision images from PM-relevant pages (identified from selected_text).
         # Sending images from the actual maintenance pages gives GPT far better context
@@ -4022,41 +4186,75 @@ def extract_pm_sections_auto(
         appendix_index = _build_appendix_index(manual.full_text)
         if appendix_index:
             logger.debug("  Built appendix index: %d entries", len(appendix_index))
-        prompt = _build_user_prompt_auto(
-            manual,
-            selected_text=selected_text,
-            appendix_index=appendix_index,
-            equipment_class=_extraction_context.get("equipment_class", ""),
-        )
-        _check_cancelled(cancel_event)
-        _push(f"AI analysis of {filename} ({idx_m}/{total})…")
-        logger.info(f"  Calling Azure OpenAI ({deploy}) for auto extraction...")
         system = _get_system_prompt_auto(context=_extraction_context) + "\n\n" + get_guidelines_prompt()
-        # Collect logprob entropy for multi-signal confidence scoring (Feature 1).
-        _call_meta: dict = {}
-        try:
-            # A large manual can keep the model busy for minutes; without a
-            # heartbeat the UI cannot distinguish that from a dropped connection.
-            with _Heartbeat(_push, f"AI analysis of {filename} ({idx_m}/{total})"):
-                raw_response = _cached_ai_call(
-                    client, manual_path, deploy, system, prompt,
-                    images_b64=images_b64 or None,
-                    table_images_b64=table_page_renders or None,
-                    out_meta=_call_meta)
-        except CostLimitExceeded:
-            raise
-        except Exception as e:
-            logger.error(f"  Azure OpenAI call failed: {e}")
-            raise RuntimeError(
-                f"Azure OpenAI API error for '{filename}': {e}. "
-                "Check that AZURE_OPENAI_API_KEY and AZURE_OPENAI_ENDPOINT are set correctly."
-            ) from e
 
-        _logprob_entropy = _call_meta.get("logprob_entropy", 0.5)
-        if _logprob_entropy != 0.5:
-            logger.debug("  Logprob entropy: %.3f", _logprob_entropy)
+        raw_data: list[dict] = []
+        _logprob_entropy = 0.5
+        n_chunks = len(text_chunks)
+        for chunk_no, chunk_text in enumerate(text_chunks, start=1):
+            _check_cancelled(cancel_event)
+            # Stop before spending on a pass that would breach the budget rather
+            # than discovering it mid-call.
+            USAGE.check_budget()
 
-        raw_data = _parse_claude_response(raw_response, filename)
+            label = (f"AI analysis of {filename} ({idx_m}/{total})"
+                     if n_chunks == 1
+                     else f"AI analysis of {filename} — pass {chunk_no}/{n_chunks}")
+            _push(label + "…")
+            logger.info("  Calling Azure OpenAI (%s), pass %d/%d, %d chars...",
+                        deploy, chunk_no, n_chunks, len(chunk_text))
+
+            prompt = _build_user_prompt_auto(
+                manual,
+                selected_text=chunk_text,
+                appendix_index=appendix_index,
+                equipment_class=_extraction_context.get("equipment_class", ""),
+            )
+            # Images belong to the pages the FIRST pass covers; sending the same
+            # ones with every pass would repeat their token cost for no gain.
+            _imgs = images_b64 if chunk_no == 1 else None
+            _tables = table_page_renders if chunk_no == 1 else None
+            _call_meta: dict = {}
+            try:
+                # A large manual can keep the model busy for minutes; without a
+                # heartbeat the UI cannot distinguish that from a dropped connection.
+                with _Heartbeat(_push, label):
+                    raw_response = _cached_ai_call(
+                        client, manual_path, deploy, system, prompt,
+                        images_b64=_imgs or None,
+                        table_images_b64=_tables or None,
+                        out_meta=_call_meta)
+            except (CostLimitExceeded, ExtractionCancelled):
+                raise
+            except Exception as e:
+                logger.error(f"  Azure OpenAI call failed: {e}")
+                if raw_data:
+                    # Keep what earlier passes already produced.
+                    logger.warning("  Pass %d/%d failed — continuing with %d job(s) "
+                                   "from earlier passes", chunk_no, n_chunks, len(raw_data))
+                    break
+                raise RuntimeError(
+                    f"Azure OpenAI API error for '{filename}': {e}. "
+                    "Check that AZURE_OPENAI_API_KEY and AZURE_OPENAI_ENDPOINT are set correctly."
+                ) from e
+
+            if chunk_no == 1:
+                _logprob_entropy = _call_meta.get("logprob_entropy", 0.5)
+                if _logprob_entropy != 0.5:
+                    logger.debug("  Logprob entropy: %.3f", _logprob_entropy)
+
+            chunk_jobs = _parse_claude_response(raw_response, f"{filename}#{chunk_no}")
+            logger.info("  Pass %d/%d returned %d job(s)",
+                        chunk_no, n_chunks, len(chunk_jobs))
+            raw_data.extend(chunk_jobs)
+
+            # A manual whose selected pages yield nothing twice running is a
+            # specification sheet, not a service manual — stop paying for passes.
+            if n_chunks > 2 and chunk_no >= 2 and not raw_data:
+                logger.info("  No PM content in the first %d pass(es) — "
+                            "skipping the remaining %d to avoid pointless spend",
+                            chunk_no, n_chunks - chunk_no)
+                break
 
         # Validate each job dict and retry once if there are fixable errors.
         all_errors = [
@@ -4240,18 +4438,37 @@ def extract_pm_sections_auto(
 
             # Coherence check: run structural + logical agents on judge-flagged or
             # low-confidence sections to auto-correct step ordering issues.
+            # Costs 2-3 calls per section, so it is capped and spent on the jobs
+            # least likely to be right.
             coherence_candidates = [
                 s for s in deduped
                 if (s.judge_flags and len(s.judge_flags) >= 1)
                 or (s.confidence is not None and s.confidence < 0.65)
             ]
-            if coherence_candidates:
-                logger.info(
-                    "  Running coherence check on %d section(s)…",
-                    len(coherence_candidates),
-                )
-                for s in coherence_candidates:
-                    _run_coherence_check(s, client, deploy)
+            cap = CONFIG.max_coherence_sections
+            if coherence_candidates and cap:
+                coherence_candidates.sort(key=lambda s: (s.confidence or 0.0))
+                if len(coherence_candidates) > cap:
+                    logger.info(
+                        "  Coherence check capped at %d of %d candidate(s) "
+                        "(lowest confidence first; raise AMD_MAX_COHERENCE_SECTIONS "
+                        "to check more at ~3 extra calls each)",
+                        cap, len(coherence_candidates),
+                    )
+                    coherence_candidates = coherence_candidates[:cap]
+
+                logger.info("  Running coherence check on %d section(s)…",
+                            len(coherence_candidates))
+                _push(f"Quality-checking {len(coherence_candidates)} job(s) in {filename}…")
+                # Independent per section — run them concurrently, bounded by the
+                # configured worker count so a large batch cannot burst into a
+                # rate limit.
+                c_workers = max(1, min(CONFIG.max_workers, len(coherence_candidates)))
+                with ThreadPoolExecutor(max_workers=c_workers) as pool:
+                    list(pool.map(lambda s: _run_coherence_check(s, client, deploy),
+                                  coherence_candidates))
+            elif coherence_candidates:
+                logger.info("  Coherence check disabled (AMD_MAX_COHERENCE_SECTIONS=0)")
 
         return deduped
 

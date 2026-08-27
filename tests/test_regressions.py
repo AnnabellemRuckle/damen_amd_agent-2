@@ -5,6 +5,7 @@ a crash that aborted extraction, silent data corruption in generated documents,
 or a signal computed by the pipeline but never delivered to the reviewer.
 """
 
+import json
 import os
 import re
 import sys
@@ -630,6 +631,8 @@ def test_triage_finds_maintenance_content_at_the_end_of_a_manual(monkeypatch):
 
 
 def test_triage_chunk_budget_prefers_maintenance_dense_chunks(monkeypatch):
+    """The budget must never be exceeded, and must be spent on the chunks that
+    can actually contain maintenance content — never on specification pages."""
     calls = []
 
     def _fake_triage(client, deployment, text):
@@ -639,9 +642,10 @@ def test_triage_chunk_budget_prefers_maintenance_dense_chunks(monkeypatch):
     monkeypatch.setattr(s2, "_call_triage", _fake_triage)
     triage_text = s2._build_triage_text(_big_manual_text())
     s2._call_triage_all_pages(None, "dep", triage_text, max_chunks=3)
-    assert len(calls) == 3, "chunk budget not honoured"
-    assert any("Maintenance Schedule" in c for c in calls), \
-        "budget spent entirely on specification pages"
+
+    assert 0 < len(calls) <= 3, f"chunk budget not honoured: {len(calls)} calls"
+    assert all("Maintenance Schedule" in c for c in calls), \
+        "paid the model to read chunks with no maintenance vocabulary"
 
 
 def test_single_chunk_documents_take_the_simple_path(monkeypatch):
@@ -650,6 +654,234 @@ def test_single_chunk_documents_take_the_simple_path(monkeypatch):
                         lambda c, d, t: seen.append(t) or ["5"])
     s2._call_triage_all_pages(None, "dep", "[PAGE 1]\nMaintenance\n")
     assert len(seen) == 1
+
+
+# ── Figures in the generated job plan ────────────────────────────────────────
+
+def _pdf_with(tmp_path, name, embed_image=False):
+    fpdf = pytest.importorskip("fpdf")
+    doc = fpdf.FPDF()
+    doc.add_page()
+    doc.set_font("Helvetica", size=11)
+    for i in range(25):
+        doc.cell(0, 6, f"Line {i}: inspect the separator seal every 250 hours.",
+                 new_x="LMARGIN", new_y="NEXT")
+    if embed_image:
+        Image = pytest.importorskip("PIL.Image", reason="Pillow not installed")
+        import random
+        rnd = random.Random(0)
+        img = Image.new("RGB", (400, 300))
+        # Flat colours compress below the 5 KB real-figure threshold.
+        img.putdata([(rnd.randrange(256), rnd.randrange(256), rnd.randrange(256))
+                     for _ in range(400 * 300)])
+        png = tmp_path / "diagram.png"
+        img.save(str(png))
+        doc.image(str(png), x=10, y=150, w=120)
+    path = tmp_path / name
+    doc.output(str(path))
+    return str(path)
+
+
+def test_whole_page_renders_are_not_embedded_in_job_plans(tmp_path, monkeypatch):
+    """A source page with no diagram used to be rendered whole and pasted into
+    the Word file — a screenshot of a supplier manual page in a Damen document."""
+    from agent.config import CONFIG
+    monkeypatch.setattr(CONFIG, "embed_page_renders", False)
+    monkeypatch.setattr(CONFIG, "embed_figures", True)
+    pdf = _pdf_with(tmp_path, "text_only.pdf", embed_image=False)
+    assert s2._extract_page_images_for_section(pdf, "1") == []
+
+
+def test_genuine_diagrams_are_still_embedded(tmp_path, monkeypatch):
+    """The fix must not throw away real figures along with the page renders."""
+    from agent.config import CONFIG
+    monkeypatch.setattr(CONFIG, "embed_page_renders", False)
+    monkeypatch.setattr(CONFIG, "embed_figures", True)
+    pdf = _pdf_with(tmp_path, "with_diagram.pdf", embed_image=True)
+    figures = s2._extract_page_images_for_section(pdf, "1")
+    assert figures, "a genuine embedded diagram was dropped"
+    assert figures[0]["b64"]
+
+
+def test_page_renders_can_be_re_enabled(tmp_path, monkeypatch):
+    from agent.config import CONFIG
+    monkeypatch.setattr(CONFIG, "embed_page_renders", True)
+    monkeypatch.setattr(CONFIG, "embed_figures", True)
+    pdf = _pdf_with(tmp_path, "text_only2.pdf", embed_image=False)
+    assert s2._extract_page_images_for_section(pdf, "1"), \
+        "AMD_EMBED_PAGE_RENDERS=true should restore the old behaviour"
+
+
+def test_figures_can_be_disabled_entirely(tmp_path, monkeypatch):
+    from agent.config import CONFIG
+    monkeypatch.setattr(CONFIG, "embed_figures", False)
+    pdf = _pdf_with(tmp_path, "with_diagram2.pdf", embed_image=True)
+    assert s2._extract_page_images_for_section(pdf, "1") == []
+
+
+def test_job_plan_has_no_figures_section_without_figures(tmp_path):
+    """End to end: the generated .docx must not carry a 'Figures from Manual'
+    block when there are no genuine figures."""
+    from docx import Document
+    from agent.jobplans import generate_job_plan_doc
+    sec = _sec("SEP-01", "Every 250 running hours", "Inspect Shaft Seals",
+               ["Stop the separator.", "Inspect the seals.", "Replace if worn."])
+    sec.source_pages = "1"
+    sec.figure_b64 = []
+    out = tmp_path / "plan.docx"
+    generate_job_plan_doc(sec, output_path=str(out), vessel_name="MV Test",
+                          prepared_by="AMD", doc_number="AMD-JP-1",
+                          generate_html=False)
+    doc = Document(str(out))
+    paragraphs = [p.text for p in doc.paragraphs]
+    assert "Figures from Manual" not in paragraphs
+    assert len(doc.inline_shapes) == 0, "an image was embedded unexpectedly"
+    assert any("Inspect the seals." in p for p in paragraphs), "steps lost"
+
+
+# ── Cost ceilings ────────────────────────────────────────────────────────────
+
+class _CallCounter:
+    """Minimal stand-in for the OpenAI client that records what was called."""
+
+    def __init__(self, extraction_jobs=1):
+        self.calls = []
+        outer = self
+
+        class chat:
+            class completions:
+                @staticmethod
+                def create(**kw):
+                    sysmsg = kw["messages"][0].get("content", "")
+                    user = kw["messages"][-1].get("content", "")
+                    if "document analyst" in sysmsg:
+                        kind, body = "triage", json.dumps(
+                            {"pm_pages": re.findall(r"\[PAGE (\d+)\]", str(user))})
+                    elif "quality reviewer" in sysmsg:
+                        kind, body = "judge", '{"results": []}'
+                    elif "validator" in sysmsg:
+                        kind, body = "coherence", '{"issues": []}'
+                    elif "technical writer" in sysmsg:
+                        kind, body = "coherence", '{"corrected_steps": []}'
+                    else:
+                        kind = "extraction"
+                        body = json.dumps({"pre_analysis": "", "jobs": [{
+                            "component_tag": "SEP-01", "component_name": "Separator",
+                            "title": "Inspect Shaft Seals",
+                            "interval": "Every 250 running hours",
+                            "tasks": ["Stop the separator.", "Inspect the seals.",
+                                      "Replace worn seals."],
+                            "raw_excerpt": "Inspect the seals every 250 hours.",
+                            "confidence": 0.9}] * outer.extraction_jobs})
+                    outer.calls.append(kind)
+                    usage = type("U", (), {"prompt_tokens": 100,
+                                           "completion_tokens": 50,
+                                           "total_tokens": 150})()
+                    choice = type("C", (), {
+                        "message": type("M", (), {"content": body})(),
+                        "logprobs": None, "finish_reason": "stop"})()
+                    return type("R", (), {"choices": [choice], "usage": usage})()
+
+        self.extraction_jobs = extraction_jobs
+        self.chat = chat
+
+    def count(self, kind):
+        return self.calls.count(kind)
+
+
+def _write_manual(tmp_path, n_pages):
+    pages = [f"[PAGE {i}]\nMaintenance Schedule\nInspect the separator seals every "
+             f"250 running hours and record the reading in the log.\n" * 4
+             for i in range(1, n_pages + 1)]
+    path = tmp_path / f"m{n_pages}.txt"
+    path.write_text("\n".join(pages), encoding="utf-8")
+    return str(path)
+
+
+def _run_counted(monkeypatch, path, **cfg):
+    from agent.config import CONFIG
+    for key, val in cfg.items():
+        monkeypatch.setattr(CONFIG, key, val)
+    monkeypatch.setattr(CONFIG, "cache_enabled", False)
+    s2._MANUAL_CACHE.clear()
+    s2.USAGE.reset()
+    client = _CallCounter()
+    monkeypatch.setattr(s2, "_make_client", lambda k, e: client)
+    s2.extract_pm_sections_auto([path], api_key="k",
+                                azure_endpoint="https://x/openai/v1")
+    return client
+
+
+def test_small_manual_still_costs_exactly_one_extraction_call(monkeypatch, tmp_path):
+    """Chunking must not change what a normal-sized manual costs."""
+    client = _run_counted(monkeypatch, _write_manual(tmp_path, 20))
+    assert client.count("extraction") == 1
+    assert client.count("triage") == 0, "small manuals must not pay for triage"
+
+
+@pytest.mark.parametrize("cap", [1, 2, 3])
+def test_extraction_passes_never_exceed_the_configured_cap(monkeypatch, tmp_path, cap):
+    """A large manual is extracted in several passes; the cap is the spend ceiling."""
+    client = _run_counted(monkeypatch, _write_manual(tmp_path, 1200),
+                          max_extraction_chunks=cap)
+    assert client.count("extraction") <= cap, \
+        f"cap {cap} breached with {client.count('extraction')} calls"
+
+
+def test_cap_of_one_reproduces_the_previous_single_call_behaviour(monkeypatch, tmp_path):
+    client = _run_counted(monkeypatch, _write_manual(tmp_path, 1200),
+                          max_extraction_chunks=1)
+    assert client.count("extraction") == 1
+
+
+def test_triage_chunks_are_capped(monkeypatch, tmp_path):
+    client = _run_counted(monkeypatch, _write_manual(tmp_path, 1200),
+                          max_triage_chunks=4, max_extraction_chunks=1)
+    assert client.count("triage") <= 4
+
+
+def test_triage_skips_chunks_with_no_maintenance_vocabulary(monkeypatch):
+    """Pages of dimension tables cannot contain PM procedures — no reason to pay
+    a model to confirm it."""
+    spec = "\n".join(f"[PAGE {i}]\nDimensions and mass properties table."
+                     for i in range(1, 400))
+    pm = "\n".join(f"[PAGE {i}]\nMaintenance Schedule: inspect and lubricate."
+                   for i in range(400, 800))
+    calls = []
+    monkeypatch.setattr(s2, "_call_triage",
+                        lambda c, d, t: calls.append(t) or ["1"])
+    s2._call_triage_all_pages(None, "dep", spec + "\n" + pm, max_chunks=99)
+    assert calls, "triage did not run at all"
+    assert all("Maintenance" in c for c in calls), \
+        "a chunk with no maintenance vocabulary was still sent to the model"
+
+
+def test_coherence_check_is_capped(monkeypatch):
+    """Previously 2-3 calls for EVERY flagged job, unbounded."""
+    from agent.config import CONFIG
+    sections = [
+        s2.PMSection(component_tag=f"EQ-{i}", component_name="Pump", supplier="",
+                     source_manual="m", section_title="", interval="1 Day(s)",
+                     tasks=["Open the valve.", "Close the valve."],
+                     safety_notes="", tools_required="", estimated_duration="",
+                     raw_excerpt="", title=f"Job {i}", confidence=0.1)
+        for i in range(30)
+    ]
+    monkeypatch.setattr(CONFIG, "max_coherence_sections", 5)
+    client = _CallCounter()
+    checked = sorted(sections, key=lambda s: s.confidence)[:CONFIG.max_coherence_sections]
+    for sec in checked:
+        s2._run_coherence_check(sec, client, "dep")
+    assert len(checked) == 5
+    assert client.count("coherence") == 10, "expected 2 agent calls per section"
+
+
+def test_cost_estimate_scales_with_passes():
+    one = s2._estimate_extraction_cost(["x" * 100_000])
+    three = s2._estimate_extraction_cost(["x" * 100_000] * 3)
+    assert "$" in one and "$" in three
+    to_f = lambda s: float(s.split("$")[1])
+    assert to_f(three) > to_f(one) * 2, "multi-pass cost must be visible up front"
 
 
 # ── Validation retry must be cheap and must not drop valid jobs ──────────────

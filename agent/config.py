@@ -78,6 +78,31 @@ class Config:
     # Vector-flowchart detection scans the whole document before any text is
     # extracted. Skip it on documents longer than this (0 = never skip).
     flowchart_max_pages: int = 250
+
+    # ── Figures embedded in generated job plans ──────────────────────────────
+    # Embed genuine diagrams/photos found on the source pages.
+    embed_figures: bool = True
+    # When a source page has no embedded diagram, the extractor can render the
+    # WHOLE PAGE as an image. That puts a screenshot of a supplier manual page
+    # into the Damen job plan, which is noise (and reproduces third-party
+    # material wholesale), so it is off by default.
+    embed_page_renders: bool = False
+
+    # ── Cost ceilings ────────────────────────────────────────────────────────
+    # A manual larger than the per-call text budget is extracted in several
+    # passes so its later chapters are not simply discarded. Each pass repeats
+    # the ~11.6k-token system prompt, so this is a hard cap on spend per manual:
+    # 1 = previous behaviour (one call, later content dropped).
+    max_extraction_chunks: int = 3
+    # Triage reads page headings across the whole document to find the
+    # maintenance pages. Each chunk is a cheap call (~$0.013), but on a very
+    # large manual they add up, so the number is capped too. Chunks containing
+    # no maintenance vocabulary are skipped locally for free before this applies.
+    max_triage_chunks: int = 8
+    # The coherence check costs 2-3 calls PER job and was previously unbounded —
+    # 40 flagged jobs meant 120 extra calls. Only the least confident jobs are
+    # checked. 0 disables the pass entirely.
+    max_coherence_sections: int = 8
     # Reject uploads larger than this (MB). 0 = no limit. Very large manuals can
     # exhaust memory on a small host before producing anything.
     max_upload_mb: int = 0
@@ -109,7 +134,12 @@ class Config:
             enable_docling=_env_bool("AMD_ENABLE_DOCLING", True),
             heartbeat_seconds=_env_float("AMD_HEARTBEAT_SECONDS", 5.0),
             flowchart_max_pages=_env_int("AMD_FLOWCHART_MAX_PAGES", 250),
+            embed_figures=_env_bool("AMD_EMBED_FIGURES", True),
+            embed_page_renders=_env_bool("AMD_EMBED_PAGE_RENDERS", False),
             max_upload_mb=_env_int("AMD_MAX_UPLOAD_MB", 0),
+            max_extraction_chunks=max(1, _env_int("AMD_MAX_EXTRACTION_CHUNKS", 3)),
+            max_triage_chunks=max(1, _env_int("AMD_MAX_TRIAGE_CHUNKS", 8)),
+            max_coherence_sections=max(0, _env_int("AMD_MAX_COHERENCE_SECTIONS", 8)),
             guidelines_path=os.environ.get("DAMEN_GUIDELINES_PATH", ""),
         )
         for k, v in overrides.items():

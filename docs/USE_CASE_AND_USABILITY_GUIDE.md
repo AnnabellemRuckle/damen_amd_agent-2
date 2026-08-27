@@ -130,6 +130,22 @@ Key endpoints in `server.py`:
 - `POST /api/feedback`: Record an engineer edit or rejection (`logs/feedback.jsonl`).
 - `GET /api/feedback/summary`: Aggregate edit patterns by field and confidence band.
 
+## Large Manuals
+A manual too large for one model call is extracted in several passes rather than
+having its later chapters silently discarded. Triage reads page headings across
+the **whole** document to locate the maintenance pages first.
+
+Every stage is capped so spend cannot run away, and anything the caps leave out
+is reported explicitly in the log and progress line. See `docs/COST_CONTROLS.md`
+for the measured figures and how to tune them.
+
+## Figures in Generated Job Plans
+Genuine diagrams and photos found on a job's source pages are embedded in the
+Word and Maximo HTML output. A render of the **whole manual page** is not
+embedded by default — that reproduces a supplier page inside a Damen document.
+Set `AMD_EMBED_PAGE_RENDERS=true` to restore it, or `AMD_EMBED_FIGURES=false`
+to omit figures entirely.
+
 ## Cost and Reliability Controls
 Implemented controls include:
 - Cost budget guardrail (`--max-cost` in CLI, `AMD_MAX_COST_USD` in `.env`).
