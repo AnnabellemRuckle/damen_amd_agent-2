@@ -1,0 +1,119 @@
+HOW TO ADD GOLD-STANDARD EXAMPLES
+==================================
+
+Each example is a NUMBERED SUBFOLDER containing the source PDF(s) and the
+correct output JSON. The agent loads all examples automatically at startup.
+No code changes are needed — just drop the files and restart the server.
+
+
+FOLDER STRUCTURE
+----------------
+
+  input/examples/
+    001/
+      supplier_manual.pdf        ← the source PDF(s)
+      other_manual.pdf           ← optional: include all PDFs that were used
+      output.json                ← correct PMSection JSON the model should produce
+      metadata.json              ← optional: equipment class + language + structure
+    002/
+      hydraulic_pump_manual.pdf
+      output.json
+      metadata.json
+    003/
+      …
+
+METADATA FILE (metadata.json) — enables adaptive example selection
+------------------------------------------------------------------
+Adding metadata lets the agent pick the most relevant examples for each manual
+(e.g. showing a pump example when processing a pump manual, not a separator example).
+
+  {
+    "equipment_class": "pump",
+    "language": "en",
+    "structure": "tabular"
+  }
+
+  equipment_class  one of: separator, pump, compressor, engine, gearbox,
+                           hydraulic, filter, heat_exchanger, valve, fan, general
+  language         ISO 639-1 code: "en", "nl", "de", "fr", "es", "no"
+  structure        one of: tabular, numbered, prose
+
+All fields are optional. Examples without metadata are still used but ranked
+lower than examples whose metadata matches the current manual's attributes.
+
+Rules:
+- Folder names can be anything (001, 002, engine_room, separator_v2, …)
+  but numbering them keeps the order predictable.
+- Include ALL PDFs that contributed to the job plan — if the engineer used
+  two manuals to produce the output, put both in the folder.
+- The agent extracts text from the PDFs using the same pdfplumber pipeline as
+  production, so the model sees the same text it would see during a real run.
+- Extracted text is cached in _text_cache.json (auto-created) so the server
+  starts fast after the first load. Delete this file to force re-extraction.
+
+
+OUTPUT FILE (output.json)
+--------------------------
+A valid JSON array of PMSection objects — exactly what the extraction should
+produce for the given manual(s). Use the canonical Maximo interval strings.
+
+Required fields per job:
+  component_tag    string   e.g. "SEP-001"
+  component        string   e.g. "Oil Separator"
+  title            string   verb + equipment noun — "Drain Separator Manually"
+  procedure_title  string   action-noun — "Drain Condensate from Separator"
+  interval         string   canonical Maximo value (see list below)
+  work_type        string   always "PM"
+  labor            string   always "" (empty)
+  criteria         string   always "" (empty)
+  tasks            array    list of procedure step strings
+  damen_recommendation  string  conditional/variant notes, or ""
+  source_pages     string   page number(s) from the manual, or ""
+  confidence       number   0.0–1.0
+
+Example output.json:
+[
+  {
+    "component_tag": "SEP-001",
+    "component": "Centrifugal Separator",
+    "title": "Drain Separator Manually",
+    "procedure_title": "Drain Condensate from Separator",
+    "interval": "1 Day(s)",
+    "work_type": "PM",
+    "labor": "",
+    "criteria": "",
+    "tasks": [
+      "Drain the separator manually by unscrewing the valve.",
+      "Allow condensate to fully discharge.",
+      "Re-tighten the valve."
+    ],
+    "damen_recommendation": "",
+    "source_pages": "12",
+    "confidence": 0.95
+  }
+]
+
+
+CANONICAL INTERVAL STRINGS
+---------------------------
+Use exactly these strings in output.json:
+
+  "1 Day(s)"              "2 Day(s)"            "7 Day(s)"
+  "14 Day(s)"             "1 Month(s)"          "3 Month(s)"
+  "6 Month(s)"            "1 Year(s)"           "2 Year(s)"
+  "Every 250 running hours"                     "Every 500 running hours"
+  "Every 1000 running hours"                    "Every 2000 running hours"
+  "Every 4000 running hours"
+  "As Required"
+
+
+WHAT MAKES A GOOD EXAMPLE
+--------------------------
+Prioritise examples that cover patterns NOT already in the hardcoded Hypersep
+example (which demonstrates daily drain + valve sequence):
+
+- Running-hour intervals (250 h, 500 h, 1000 h, …)
+- Multi-component manuals (one PDF, multiple jobs for different systems)
+- Dutch, German, French, or Spanish maintenance sections
+- Tables with interval columns (most common mis-extraction pattern)
+- Manuals where the correct answer is [] (product spec sheet, no PM content)

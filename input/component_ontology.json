@@ -1,0 +1,202 @@
+{
+  "_comment": "Component name ontology — maps variant names from supplier manuals to canonical Maximo asset identifiers. Add entries here; the agent fuzzy-matches at extraction time.",
+  "components": [
+    {
+      "canonical": "Seawater Cooling Pump",
+      "maximo_asset_type": "PUMP-SW-COOL",
+      "category": "cooling_system",
+      "aliases": [
+        "sea water pump", "SW pump", "seawater pump", "SW cooling pump",
+        "cooling water pump SW", "pompe eau de mer", "zeewater pomp",
+        "seawater circulating pump", "raw water pump"
+      ]
+    },
+    {
+      "canonical": "Freshwater Cooling Pump",
+      "maximo_asset_type": "PUMP-FW-COOL",
+      "category": "cooling_system",
+      "aliases": [
+        "fresh water pump", "FW pump", "freshwater pump", "FW cooling pump",
+        "jacket water pump", "HT water pump", "LT water pump",
+        "zoet water pomp", "Frischwasserpumpe"
+      ]
+    },
+    {
+      "canonical": "Fuel Oil Separator",
+      "maximo_asset_type": "SEP-FO",
+      "category": "fuel_system",
+      "aliases": [
+        "FO purifier", "fuel purifier", "centrifuge fuel oil",
+        "fuel oil centrifuge", "diesel separator", "HFO separator",
+        "MGO separator", "Alfa Laval separator", "centrifugeuse fioul"
+      ]
+    },
+    {
+      "canonical": "Lube Oil Separator",
+      "maximo_asset_type": "SEP-LO",
+      "category": "lubrication_system",
+      "aliases": [
+        "LO purifier", "lube oil purifier", "oil centrifuge",
+        "lub oil separator", "lubricating oil separator",
+        "smeerolie centrifuge", "Schmierölzentrifuge"
+      ]
+    },
+    {
+      "canonical": "Main Engine",
+      "maximo_asset_type": "ENG-MAIN",
+      "category": "propulsion",
+      "aliases": [
+        "main diesel engine", "propulsion engine", "MAN engine",
+        "Caterpillar engine", "Wartsila engine", "Cummins engine",
+        "hoofdmotor", "Hauptmotor", "moteur principal"
+      ]
+    },
+    {
+      "canonical": "Auxiliary Engine",
+      "maximo_asset_type": "ENG-AUX",
+      "category": "power_generation",
+      "aliases": [
+        "genset", "generator set", "diesel generator", "DG set",
+        "auxiliary diesel", "aux engine", "emergency generator",
+        "hulpmotor", "Hilfsdiesel", "groupe électrogène"
+      ]
+    },
+    {
+      "canonical": "Fuel Oil Transfer Pump",
+      "maximo_asset_type": "PUMP-FO-TRANS",
+      "category": "fuel_system",
+      "aliases": [
+        "FO transfer pump", "fuel transfer pump", "fuel oil pump",
+        "diesel transfer pump", "brandstof pomp"
+      ]
+    },
+    {
+      "canonical": "Bilge Pump",
+      "maximo_asset_type": "PUMP-BILGE",
+      "category": "bilge_system",
+      "aliases": [
+        "bilge pumping system", "bilge water pump", "bilge ejector",
+        "lenspomp", "Lenzpumpe", "pompe de cale"
+      ]
+    },
+    {
+      "canonical": "Ballast Pump",
+      "maximo_asset_type": "PUMP-BALLAST",
+      "category": "ballast_system",
+      "aliases": [
+        "ballast water pump", "ballasting pump", "trimming pump",
+        "ballastpomp", "Ballastpumpe"
+      ]
+    },
+    {
+      "canonical": "Air Compressor",
+      "maximo_asset_type": "COMP-AIR",
+      "category": "compressed_air",
+      "aliases": [
+        "starting air compressor", "control air compressor",
+        "working air compressor", "service air compressor",
+        "instrument air compressor", "perslucht compressor",
+        "Luftkompressor", "compresseur d'air"
+      ]
+    },
+    {
+      "canonical": "Hydraulic Power Unit",
+      "maximo_asset_type": "HYD-UNIT",
+      "category": "hydraulic_system",
+      "aliases": [
+        "HPU", "hydraulic unit", "hydraulic pump unit",
+        "hydraulic power pack", "hydraulische unit",
+        "Hydraulikaggregat", "groupe hydraulique"
+      ]
+    },
+    {
+      "canonical": "Gearbox",
+      "maximo_asset_type": "GEAR-MAIN",
+      "category": "propulsion",
+      "aliases": [
+        "reduction gearbox", "reverse reduction gear", "RR gearbox",
+        "marine gearbox", "gear unit", "reductiekast",
+        "Getriebe", "boîte de vitesses", "Twin Disc", "Reintjes"
+      ]
+    },
+    {
+      "canonical": "Shaft Seal",
+      "maximo_asset_type": "SEAL-SHAFT",
+      "category": "propulsion",
+      "aliases": [
+        "stern tube seal", "propeller shaft seal", "lip seal",
+        "mechanical seal shaft", "asdichting", "Wellendichtung",
+        "joint d'arbre", "Simplex seal", "Wärtsilä shaft seal"
+      ]
+    },
+    {
+      "canonical": "Fuel Oil Booster Pump",
+      "maximo_asset_type": "PUMP-FO-BOOST",
+      "category": "fuel_system",
+      "aliases": [
+        "HFO booster pump", "fuel booster pump", "FO booster",
+        "viscosity control pump", "fuel supply pump"
+      ]
+    },
+    {
+      "canonical": "Sewage Treatment Plant",
+      "maximo_asset_type": "SEWAGE-PLANT",
+      "category": "environmental",
+      "aliases": [
+        "STP", "sewage plant", "marine sanitation device",
+        "biological sewage treatment", "afvalwaterzuivering",
+        "Kläranlage", "station d'épuration"
+      ]
+    },
+    {
+      "canonical": "Oil Water Separator",
+      "maximo_asset_type": "OWS",
+      "category": "environmental",
+      "aliases": [
+        "OWS", "bilge water separator", "15 ppm separator",
+        "bilge cleaner", "oily water separator",
+        "olie-water scheider", "Bilgenwasserabscheider"
+      ]
+    },
+    {
+      "canonical": "Fire Fighting Pump",
+      "maximo_asset_type": "PUMP-FIRE",
+      "category": "fire_fighting",
+      "aliases": [
+        "fire pump", "emergency fire pump", "general service pump",
+        "fire and bilge pump", "fire GS pump",
+        "brandbluspompe", "Feuerlöschpumpe"
+      ]
+    },
+    {
+      "canonical": "Deck Crane",
+      "maximo_asset_type": "CRANE-DECK",
+      "category": "deck_machinery",
+      "aliases": [
+        "cargo crane", "provision crane", "stores crane",
+        "davit crane", "knuckle boom crane", "dek kraan",
+        "Deckkran", "grue de pont", "Palfinger crane", "Heila crane"
+      ]
+    },
+    {
+      "canonical": "Windlass",
+      "maximo_asset_type": "WINDLASS",
+      "category": "deck_machinery",
+      "aliases": [
+        "anchor windlass", "mooring winch", "combined windlass mooring winch",
+        "ankerlier", "Ankerwinde", "treuil d'ancrage"
+      ]
+    },
+    {
+      "canonical": "Steering Gear",
+      "maximo_asset_type": "STEER-GEAR",
+      "category": "steering",
+      "aliases": [
+        "rudder actuator", "hydraulic steering gear", "steering system",
+        "electro-hydraulic steering gear", "roerinstallatie",
+        "Ruderanlage", "appareil à gouverner"
+      ]
+    }
+  ],
+  "_review_queue": []
+}

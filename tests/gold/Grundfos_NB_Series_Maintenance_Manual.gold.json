@@ -1,0 +1,41 @@
+[
+  {
+    "component_tag": "PUMP-01",
+    "component": "Seawater Cooling Pump",
+    "title": "Grundfos NB Pump Daily Checks",
+    "interval": "1 Day(s)",
+    "tasks": [
+      "Verify pump running smoothly without abnormal vibration or noise",
+      "Check mechanical seal area for dripping (max: 1 drop per 10 minutes)",
+      "Read and record differential pressure across pump",
+      "Check motor current draw (must not exceed FLA by more than 5%)"
+    ]
+  },
+  {
+    "component_tag": "PUMP-01",
+    "component": "Seawater Cooling Pump",
+    "title": "Grundfos NB Pump Monthly Inspection",
+    "interval": "1 Month(s)",
+    "tasks": [
+      "Inspect mechanical seal: check for leakage, salt deposits, or rust",
+      "Lubricate motor bearings if grease nipples fitted (Mobilux EP2, 2 to 3 pumps)",
+      "Inspect all pipe connections and bolted flanges for leakage",
+      "Verify coupling alignment (max 0.1mm parallel, 0.05mm angular)",
+      "Operate any standby pump for minimum 30 minutes"
+    ]
+  },
+  {
+    "component_tag": "PUMP-01",
+    "component": "Seawater Cooling Pump",
+    "title": "Grundfos NB Pump 6-Month Impeller Inspection",
+    "interval": "6 Month(s)",
+    "tasks": [
+      "Remove pump rear cover and inspect impeller for erosion or fouling",
+      "Measure impeller clearance to wear ring; replace if gap over 0.5mm (NB 100)",
+      "Replace mechanical seal if leakage exceeds 1 drop per minute",
+      "Re-lubricate motor bearings",
+      "Inspect suction strainer basket; clean and replace if damaged",
+      "Check and tighten all foundation bolts"
+    ]
+  }
+]

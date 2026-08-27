@@ -1,0 +1,43 @@
+Grundfos
+Grundfos NB Series Marine Centrifugal Pumps
+
+
+1. PRODUCT DESCRIPTION
+======================
+This manual covers the NB and NBE series of in-line centrifugal pumps. The marine variants are designed for seawater cooling (NB 100-200), fresh water cooling (NB 65-160), and fire/general service (NB 65-200) duties.
+All pumps feature a back-pull-out design for in-situ maintenance. Seal: mechanical shaft seal. Materials: cast iron body, stainless steel impeller for marine service.
+
+SECTION 5: PREVENTIVE MAINTENANCE SCHEDULE
+==========================================
+The following maintenance schedule applies to all NB Series pumps in marine service. Actual intervals may need to be shortened based on water quality and duty cycle.
+
+5.1 DAILY CHECKS
+- Verify pump is running smoothly without abnormal vibration or noise
+- Check mechanical seal area for any dripping (max acceptable: 1 drop per 10 minutes)
+- Read and record differential pressure across pump (compare to commissioning baseline)
+- Check motor current draw (must not exceed nameplate FLA by more than 5%)
+
+5.2 MONTHLY MAINTENANCE
+- Inspect mechanical seal visually: check for leakage traces, salt deposits, or rust around seal housing
+- Lubricate motor bearings if grease nipples fitted (use Mobilux EP2 grease, 2–3 pumps max)
+- Inspect all pipe connections and bolted flanges for leakage
+- Verify coupling alignment (max 0.1mm parallel, 0.05mm angular misalignment)
+- Operate any standby pump for minimum 30 minutes to prevent impeller seizure
+
+5.3 EVERY 6 MONTHS
+- Remove pump rear cover and inspect impeller for erosion, cavitation damage, or marine growth fouling
+- Measure impeller clearance to wear ring using feeler gauge; replace wear ring if gap >0.5mm (NB 100) or >0.4mm (NB 65)
+- Replace mechanical seal if leakage exceeds 1 drop per minute or any visible shaft groove
+- Re-lubricate motor bearings (bearing regreasing interval for L-series motor: 4,000 hours)
+- Inspect suction strainer basket; clean and replace if basket mesh damaged
+- Check and tighten all foundation bolts; verify pump-motor base alignment after tightening
+
+5.4 EVERY 2 YEARS (OR 8,000 RUNNING HOURS)
+- Full pump disassembly: remove impeller, shaft seal, and bearings
+- Measure shaft deflection and straightness with dial gauge (max deflection: 0.05mm)
+- Replace all rolling element bearings regardless of apparent condition
+- Replace all shaft seals (mechanical seals, O-rings, lip seals)
+- Inspect and measure impeller blade thickness; replace if wear >15% of original
+- Replace wear rings (suction cover and casing); restore to OEM clearances
+- Pressure test pump casing to 1.5 × operating pressure before reassembly
+- Measure insulation resistance of motor windings before restarting (minimum 10 MΩ)

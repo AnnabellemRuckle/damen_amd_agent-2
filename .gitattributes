@@ -1,0 +1,21 @@
+# Normalise text files to LF inside the repository.
+* text=auto
+
+# startup.sh is executed by bash on Linux App Service. If git ever checks it out
+# with CRLF, the container fails to start with a cryptic
+# "bash\r: No such file or directory". Pin it to LF everywhere, on every OS.
+*.sh text eol=lf
+
+# Keep binary assets byte-exact — line-ending conversion corrupts them.
+*.png   binary
+*.jpg   binary
+*.jpeg  binary
+*.gif   binary
+*.pdf   binary
+*.docx  binary
+*.dotx  binary
+*.xlsx  binary
+*.xlsm  binary
+*.xls   binary
+*.zip   binary
+*.ico   binary

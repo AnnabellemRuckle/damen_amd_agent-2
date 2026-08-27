@@ -1,0 +1,17 @@
+# Optional quality extras. Every one degrades gracefully when absent — the app
+# runs without them, it just extracts less well.
+#
+# DO NOT install these on a small Azure App Service plan. `docling` pulls in
+# PyTorch (~2 GB), which will slow or break the Oryx build, exceed the disk
+# quota on Basic tiers, and can OOM a 1.75 GB worker at runtime.
+# See docs/AZURE_APP_SERVICE.md.
+#
+#   pip install -r requirements.txt -r requirements-optional.txt
+
+# Merged-cell / spanning-header table reconstruction (TableFormer).
+# Big quality win on complex maintenance schedule tables.
+# Disable at runtime without uninstalling via AMD_ENABLE_DOCLING=false.
+docling
+
+# Automatic OCR for scanned PDFs. Also requires the Tesseract binary on PATH.
+ocrmypdf

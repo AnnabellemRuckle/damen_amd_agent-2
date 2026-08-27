@@ -1,0 +1,44 @@
+Alfa Laval
+Alfa Laval WHPX 413 Fuel Oil Purifier
+
+
+CHAPTER 1: DESCRIPTION
+======================
+The WHPX 413 is a self-cleaning disc-type centrifugal separator designed for the purification of heavy fuel oil (HFO) up to 700 cSt at 50°C. Rated throughput: 3,800 l/h.
+The separator uses the automatic Alcap (Automatic Liquid Control And Protection) system for continuous unattended operation.
+
+CHAPTER 6: MAINTENANCE PROGRAMME
+================================
+To maintain optimum performance and prevent unplanned shutdowns, Alfa Laval specifies the following maintenance intervals. Non-compliance may result in voiding the warranty and risk of bowl ejection.
+
+6.1 EVERY 50 RUNNING HOURS
+- Perform manual sludge discharge: initiate displacement water sequence and trigger bowl opening
+- Inspect gravity disc for cleanliness; wipe disc edge and check for erosion marks
+- Check and record throughput and back-pressure reading
+- Inspect centripetal pump outlet for visible sludge carryover
+- Verify heating steam temperature upstream of separator (target: 98°C for HFO 380 cSt)
+
+6.2 EVERY 500 RUNNING HOURS
+- Open top disc: remove bowl hood and top disc, clean with Alfa Laval Disc Cleaner or diesel oil
+- Inspect and replace bowl hood O-ring (Alfa Laval PN: 561456-82) if any hardening or flattening
+- Remove and inspect all distribution holes in disc stack; clear with cleaning pin if blocked
+- Check gear oil level in gear housing and worm gear casings; top up with Shell Omala S2 G 220 or equivalent
+- Inspect and clean all solenoid valve ports (water injection, displacement water, sludge discharge)
+- Test Alcap sensor (water content probe) with calibration tool; verify 4–20 mA signal linearity
+- Measure and record spindle speed (must be within ±2% of nominal: 7,300 RPM)
+
+6.3 EVERY 2,000 RUNNING HOURS — BOWL OVERHAUL
+- Full bowl disassembly: remove all disc plates, bowl hood, bowl body, and distributor
+- Clean all components in Alfa Laval Disc Cleaner solution (alkaline bath, 60°C, 30 min)
+- Inspect bowl body for cracks or erosion; replace if wall thickness <3.5mm
+- Replace all rubber seals and O-rings (use Alfa Laval seal kit PN: 564892-01)
+- Check and record disc plate thickness; replace any disc showing >0.2mm wear on disc edge
+- Replace discharge valve seat if any pitting or grooving visible
+- Inspect paring disc and centripetal pump impeller for erosion; replace if worn
+
+6.4 EVERY 8,000 RUNNING HOURS — FULL OVERHAUL
+- Replace spindle assembly and vertical shaft; send bowl to Alfa Laval service center for dynamic balancing
+- Replace worm wheel and worm shaft (gear drive); measure tooth contact pattern before assembly
+- Replace all ball bearings (upper and lower spindle bearings, horizontal shaft bearings)
+- Perform bowl balancing certificate (required by classification society at this interval)
+- Full alignment check after reassembly; vibration measurement <2.0 mm/s RMS

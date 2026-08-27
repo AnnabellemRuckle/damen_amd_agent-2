@@ -1,0 +1,51 @@
+Caterpillar Marine Power Systems
+CAT C18 ACERT Marine Generator Set
+
+
+SECTION 1: INTRODUCTION
+=======================
+This service manual provides maintenance and repair instructions for the Caterpillar C18 ACERT marine generator set. Rated power: 600 ekW / 750 kVA at 1800 RPM.
+All maintenance intervals are specified in running hours. When operating in severe duty cycles or tropical environments, reduce intervals by 25%.
+
+SECTION 4: PREVENTIVE MAINTENANCE SCHEDULE
+==========================================
+Adherence to the following maintenance schedule is a condition of warranty and class certification. All work must be performed by qualified personnel and logged in the vessel's planned maintenance system (PMS).
+
+4.1 EVERY 250 RUNNING HOURS or 3 MONTHS (whichever first)
+- Change engine oil: drain while warm, replace with Cat DEO-ULS 15W-40 (sump capacity: 42 litres)
+- Replace primary and secondary engine oil filters (both Cat filter elements)
+- Inspect engine for oil, fuel, and coolant leaks; tighten all hose clamps
+- Check and adjust valve clearances if tappet sound abnormal (recheck at next interval if adjusted)
+- Test and verify coolant SCA (supplemental coolant additive) concentration (33–50% glycol)
+- Inspect air filter restriction indicator; replace primary and secondary air filter elements if indicated
+- Check battery electrolyte level and terminal connections (starting battery and UPS)
+- Test automatic start function; verify switchboard transfer relay operation
+- Test load bank operation and voltage regulation (±1.5% at full load)
+
+4.2 EVERY 500 RUNNING HOURS or 6 MONTHS
+- Replace fuel filters: primary fuel/water separator and secondary fine filter elements
+- Inspect and test fuel injectors; send for bench test if any cylinder misfire detected
+- Clean and inspect alternator slip rings and brushes; measure brush length (replace if <12mm)
+- Inspect alternator cooling air inlet screens; clean with compressed air
+- Check flexible coupling between engine and alternator; inspect spider insert for wear/cracking
+- Flush and refill fresh water coolant circuit; test for combustion gas in coolant
+- Inspect all V-belts for wear, glazing, or cracking; replace as set if any one shows damage
+- Check and re-torque all exhaust manifold fasteners (85 N·m, SAE Grade 8)
+- Calibrate engine monitoring system (EMS): load, temperature, and pressure sensors
+
+4.3 EVERY 1,000 RUNNING HOURS or 12 MONTHS
+- Full valve train inspection: check rocker arms, push rods, and valve seats
+- Adjust valve lash per specification (intake: 0.38mm cold / exhaust: 0.64mm cold)
+- Replace engine coolant (extended life coolant ELC; Cat ELC or equivalent)
+- Inspect and clean aftercooler core (air-side and water-side); pressure test for leaks
+- Inspect crankshaft vibration damper; replace at 6,000 hours or signs of damage
+- Load bank test at 110% rated load for 2 hours; record voltage, current, frequency
+- Inspect and clean marine gear oil cooler if fitted
+
+4.4 EVERY 3,000 RUNNING HOURS
+- Replace injectors: full set replacement to maintain consistent performance across cylinders
+- Inspect and measure cylinder liners using Cat Bore Gauge; record readings
+- Inspect piston crowns via borescope (remove rocker covers); check for cracking or erosion
+- Overhaul turbocharger: clean compressor/turbine wheels, replace journal bearings
+- Full alternator inspection: check winding insulation resistance (>5 MΩ to earth)
+- Replace all rubber hoses and clamps in cooling circuit

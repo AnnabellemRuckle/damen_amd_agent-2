@@ -1,0 +1,30 @@
+[
+  {
+    "component_tag": "SEP-01",
+    "component": "Fuel Oil Separator",
+    "title": "Alfa Laval Separator 500h Inspection",
+    "interval": "Every 500 running hours",
+    "tasks": [
+      "Open top disc: remove bowl hood and top disc, clean with Alfa Laval Disc Cleaner",
+      "Inspect and replace bowl hood O-ring if any hardening or flattening",
+      "Remove and inspect all distribution holes in disc stack; clear if blocked",
+      "Check gear oil level in gear housing; top up with Shell Omala S2 G 220",
+      "Inspect all solenoid valve ports",
+      "Test Alcap sensor with calibration tool; verify 4 to 20 mA signal linearity",
+      "Measure and record spindle speed (nominal: 7,300 RPM, within 2%)"
+    ]
+  },
+  {
+    "component_tag": "SEP-01",
+    "component": "Fuel Oil Separator",
+    "title": "Alfa Laval Separator Bowl Overhaul",
+    "interval": "Every 2000 running hours",
+    "tasks": [
+      "Full bowl disassembly: remove all disc plates, bowl hood, bowl body, and distributor",
+      "Clean all components in alkaline bath solution (60 deg C, 30 min)",
+      "Inspect bowl body for cracks; replace if wall thickness below 3.5mm",
+      "Replace all rubber seals and O-rings (Alfa Laval seal kit)",
+      "Check disc plate thickness; replace any showing over 0.2mm wear on edge"
+    ]
+  }
+]

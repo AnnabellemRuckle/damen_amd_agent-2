@@ -1,0 +1,64 @@
+MAN Energy Solutions
+MAN B&W 6S60ME-C10.5 Main Engine
+
+
+1. GENERAL INFORMATION
+======================
+This manual covers the operation and maintenance of the MAN B&W 6S60ME-C10.5 two-stroke, crosshead, turbocharged and charge air cooled marine diesel engine.
+The engine is designed for continuous service with heavy fuel oil (HFO) and complies with IMO Tier II NOx regulations.
+Rated output: 12,600 kW at 105 RPM. Bore: 600mm. Stroke: 2400mm.
+
+7. PREVENTIVE MAINTENANCE
+=========================
+The preventive maintenance programme must be strictly followed to ensure reliable operation, classification society compliance, and safety. All maintenance must be recorded in the vessel's maintenance management system (MMS).
+
+7.1 DAILY MAINTENANCE TASKS
+- Check and log engine lube oil level in sump tank; replenish if below low-level mark
+- Record lube oil pressure at main bearings (nominal: 3.5–4.5 bar)
+- Check jacket cooling water temperature and level (HT circuit: 72–80°C)
+- Inspect exhaust gas temperatures per cylinder (max deviation ±15°C from mean)
+- Verify scavenge air pressure and charge air cooler outlet temperature
+- Check fuel oil supply and return temperatures (supply: 130–145°C for HFO)
+- Record and compare with baseline: RPM, power output, specific fuel oil consumption (SFOC)
+- Inspect engine room bilge for oil/water accumulation
+
+7.2 WEEKLY MAINTENANCE TASKS
+- Inspect fuel oil high-pressure pipes and unions for leakage
+- Check turbocharger speed and compare to load diagram
+- Clean lube oil cooler strainers (duplex filter, change-over and clean offline unit)
+- Test slow-turning function and manual starting procedure
+- Inspect camshaft chain tension and lubrication
+
+7.3 MAINTENANCE AT 250 RUNNING HOURS
+- Replace main lube oil filter elements (LO pressure drop >1.2 bar triggers earlier change)
+- Change duplex HFO service filters (both elements on completion)
+- Inspect and clean fuel oil booster pump strainers
+- Check tightening torque of all accessible high-pressure fuel pipe nuts (torque to specification)
+- Inspect turbocharger air filter silencer mat; clean or replace as required
+- Lubricate all grease nipples per lubrication chart (Mobilith SHC 100 or equivalent)
+- Test all engine safety trips and alarm functions (ESD panel simulation test)
+
+7.4 MAINTENANCE AT 1,000 RUNNING HOURS
+- Remove and inspect all fuel injection valves; replace nozzle tips if worn (opening pressure test: 350±10 bar)
+- Check cylinder liner wear with dial gauge; record and compare to manufacturer's limits
+- Inspect piston rod stuffing box; replace packings if bypass oil consumption exceeds 0.1 g/kWh
+- Clean and inspect scavenge ports; remove carbon deposits from piston crown
+- Overhaul turbocharger nozzle ring and compressor wheel blades; measure blade clearances
+- Change lube oil in camshaft drive chain case
+- Calibrate all temperature and pressure transmitters
+
+7.5 MAINTENANCE AT 5,000 RUNNING HOURS (MAJOR OVERHAUL)
+- Full piston overhaul: remove pistons, measure and replace piston rings, check crown for cracks (crack detection test)
+- Replace all cylinder liner O-ring seals (upper and lower)
+- Inspect and measure all main and crank pin bearings; replace if wear limits reached
+- Overhaul all fuel injection pumps (replace plunger/barrel assembly, suction/delivery valves)
+- Full turbocharger overhaul: replace bearings, inspect turbine and compressor wheels
+- Replace all cooling water pump mechanical seals and impeller wear rings
+- Hydraulic tightening of all tie rod and main bearing bolts
+- Full calibration of ME control system (EICU, FIVA valves, encoder)
+
+8. LUBRICATION SCHEDULE
+=======================
+8.1 Cylinder Oil: Feed rate 0.9–1.1 g/kWh. Use SAE 50 BN 100 cylinder oil (Shell Alexia S4, Mobilgard 570 or equivalent).
+8.2 System Oil: SAE 30 system oil, BN 5 (Shell Argina S3 30, Mobilgard M430 or equivalent).
+8.3 Turbocharger Bearing Oil: Drawn from engine system oil. Verify turbocharger lube oil inlet pressure 1.5–2.0 bar.

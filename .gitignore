@@ -1,0 +1,62 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+env/
+
+# Logs (move to logs/ before committing)
+*.log
+logs/
+
+# Generated output (not tracked — produced at runtime)
+output/*.docx
+output/*.html
+output/*.pdf
+output/*.zip
+output/*.json
+
+# Secrets
+.env
+*.env
+.env.*
+# ...but keep the placeholder template: it documents every setting the app
+# reads and contains no real values.
+!.env.example
+
+# IDE / local tooling config
+.vscode/
+.idea/
+.claude/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Temp
+*.tmp
+*.bak
+
+# Runtime caches — machine-specific, never useful in the repo.
+# .cache holds AI responses keyed by file hash; committing it means another
+# machine can serve stale extraction results as if they were fresh.
+.cache/
+.pytest_cache/
+
+# Supplier manuals are third-party OEM documents and may be licensed material.
+# The synthetic samples used by the tests are kept; drop real manuals elsewhere.
+input/manuals/*
+!input/manuals/Alfa_Laval_WHPX413_Separator_Manual.*
+!input/manuals/Caterpillar_C18_Marine_Generator_Service_Manual.*
+!input/manuals/Grundfos_NB_Series_Maintenance_Manual.*
+!input/manuals/MAN_BW_6S60ME_C10_5_Operating_Manual.*
+
+# Collected feedback and confidence telemetry contain extraction content.
+logs/feedback.jsonl
+logs/confidence_features.jsonl

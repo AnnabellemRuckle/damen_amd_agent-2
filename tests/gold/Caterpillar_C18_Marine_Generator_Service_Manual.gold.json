@@ -1,0 +1,45 @@
+[
+  {
+    "component_tag": "GEN-01",
+    "component": "Auxiliary Engine",
+    "title": "CAT C18 Generator 250h Service",
+    "interval": "Every 250 running hours",
+    "tasks": [
+      "Change engine oil: drain while warm, replace with Cat DEO-ULS 15W-40 (sump: 42 litres)",
+      "Replace primary and secondary engine oil filters",
+      "Inspect engine for oil, fuel, and coolant leaks",
+      "Test and verify coolant SCA concentration (33 to 50% glycol)",
+      "Inspect air filter restriction indicator; replace elements if indicated",
+      "Check battery electrolyte level and terminal connections",
+      "Test automatic start function; verify switchboard transfer relay operation"
+    ]
+  },
+  {
+    "component_tag": "GEN-01",
+    "component": "Auxiliary Engine",
+    "title": "CAT C18 Generator 500h Service",
+    "interval": "Every 500 running hours",
+    "tasks": [
+      "Replace fuel filters: primary fuel/water separator and secondary fine filter",
+      "Inspect and test fuel injectors; bench test if any cylinder misfire",
+      "Clean and inspect alternator slip rings and brushes; replace if brush below 12mm",
+      "Inspect flexible coupling between engine and alternator; check spider insert for wear",
+      "Flush and refill fresh water coolant circuit",
+      "Inspect all V-belts for wear, glazing, or cracking",
+      "Calibrate engine monitoring system sensors"
+    ]
+  },
+  {
+    "component_tag": "GEN-01",
+    "component": "Auxiliary Engine",
+    "title": "CAT C18 Generator 1000h Service",
+    "interval": "Every 1000 running hours",
+    "tasks": [
+      "Full valve train inspection: rocker arms, push rods, and valve seats",
+      "Adjust valve lash (intake: 0.38mm cold / exhaust: 0.64mm cold)",
+      "Replace engine coolant (Cat ELC extended life coolant)",
+      "Inspect and clean aftercooler core; pressure test for leaks",
+      "Load bank test at 110% rated load for 2 hours"
+    ]
+  }
+]

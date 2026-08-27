@@ -1,0 +1,46 @@
+[
+  {
+    "component_tag": "ME-01",
+    "component": "Main Engine",
+    "title": "MAN B&W Main Engine Daily Maintenance",
+    "interval": "1 Day(s)",
+    "tasks": [
+      "Check and log engine lube oil level in sump tank",
+      "Record lube oil pressure at main bearings (nominal: 3.5 to 4.5 bar)",
+      "Check jacket cooling water temperature and level (HT circuit: 72 to 80 deg C)",
+      "Inspect exhaust gas temperatures per cylinder (max deviation 15 deg C from mean)",
+      "Verify scavenge air pressure and charge air cooler outlet temperature",
+      "Check fuel oil supply and return temperatures (HFO supply: 130 to 145 deg C)",
+      "Record RPM, power output, specific fuel oil consumption (SFOC)"
+    ]
+  },
+  {
+    "component_tag": "ME-01",
+    "component": "Main Engine",
+    "title": "MAN B&W Main Engine 250h Service",
+    "interval": "Every 250 running hours",
+    "tasks": [
+      "Replace main lube oil filter elements",
+      "Change duplex HFO service filters (both elements)",
+      "Inspect and clean fuel oil booster pump strainers",
+      "Check tightening torque of all high-pressure fuel pipe nuts",
+      "Inspect turbocharger air filter; clean or replace as required",
+      "Lubricate all grease nipples per lubrication chart",
+      "Test all engine safety trips and alarm functions"
+    ]
+  },
+  {
+    "component_tag": "ME-01",
+    "component": "Main Engine",
+    "title": "MAN B&W Main Engine 1000h Overhaul",
+    "interval": "Every 1000 running hours",
+    "tasks": [
+      "Remove and inspect all fuel injection valves; replace nozzle tips if worn",
+      "Check cylinder liner wear with dial gauge; record and compare to limits",
+      "Inspect piston rod stuffing box; replace packings if bypass oil exceeds limits",
+      "Clean and inspect scavenge ports; remove carbon from piston crown",
+      "Overhaul turbocharger nozzle ring and compressor wheel blades",
+      "Change lube oil in camshaft drive chain case"
+    ]
+  }
+]

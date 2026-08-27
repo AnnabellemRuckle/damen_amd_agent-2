@@ -1,0 +1,16 @@
+# Core pipeline — everything needed to run the agent.
+# Keep this list deployment-safe: Azure App Service installs it on every build,
+# so heavy optional extras belong in requirements-optional.txt instead.
+openai>=1.0.0
+python-dotenv
+openpyxl
+pdfplumber
+python-docx
+fpdf2
+pandas
+pymupdf          # image extraction + diagram embedding (graceful fallback if absent)
+
+# Web server
+fastapi
+uvicorn[standard]
+python-multipart

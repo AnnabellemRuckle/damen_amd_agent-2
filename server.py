@@ -1,0 +1,985 @@
+"""
+server.py
+=========
+FastAPI backend for the Damen AMD Job Plan Agent web app.
+
+Human-in-the-loop flow (3 steps):
+
+  POST /api/extract        (multipart: files, vessel, preparer, docnum, dry_run, api_key)
+                           → extract PM jobs from manuals, return job list for user review.
+
+  POST /api/generate-docs  (JSON: {session, approved_indices})
+                           → generate Word .docx for approved jobs only, return doc list.
+
+  POST /api/generate-html  (JSON: {session})
+                           → generate Maximo HTML + ZIP after user approves the docs.
+
+  GET  /api/file/{sid}/{name}  → download a generated file (zip / docx / html).
+
+Run:
+    pip install -r requirements.txt
+    python server.py            # → http://127.0.0.1:7860
+"""
+
+import os
+import sys
+import uuid
+import json
+import copy
+import shutil
+import tempfile
+import threading
+import time
+import logging
+from contextlib import asynccontextmanager
+from datetime import date, datetime
+from typing import Optional
+
+try:
+    from dotenv import load_dotenv
+    load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
+except ImportError:
+    pass
+
+from fastapi import FastAPI, UploadFile, File, Form, HTTPException
+from fastapi.responses import HTMLResponse, JSONResponse, FileResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from agent.step2_analyze_manuals import (
+    extract_pm_sections_auto, PMSection, USAGE, set_cost_budget, CostLimitExceeded,
+    ExtractionCancelled,
+)
+from agent.jobplans              import bundle_docx_only, finalize_html
+from agent.feedback_patch        import get_patch_store
+
+def _resolve_log_dir() -> str:
+    """Return a writable directory for logs, preferring the project folder.
+
+    On Azure App Service the site root can be mounted read-only (this is what
+    WEBSITE_RUN_FROM_PACKAGE=1 does, and several deployment paths set it for
+    you). Creating the log directory unconditionally at import time therefore
+    crashed the app before it could serve a single request. Fall back to the
+    system temp directory instead of refusing to start.
+    """
+    preferred = os.environ.get("AMD_LOG_DIR") or os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "logs")
+    for candidate in (preferred, os.path.join(tempfile.gettempdir(), "damen_amd_logs")):
+        try:
+            os.makedirs(candidate, exist_ok=True)
+            probe = os.path.join(candidate, ".write_test")
+            with open(probe, "w", encoding="utf-8") as fh:
+                fh.write("ok")
+            os.unlink(probe)
+            return candidate
+        # Deliberately broad: a read-only mount raises OSError, but a malformed
+        # AMD_LOG_DIR raises ValueError. Neither is a reason to refuse to start.
+        except Exception:
+            continue
+    return ""      # no writable location — console logging only
+
+
+_log_dir = _resolve_log_dir()
+_log_file = os.path.join(_log_dir, "server_err.log") if _log_dir else ""
+_FEEDBACK_PATH = os.path.join(_log_dir, "feedback.jsonl") if _log_dir else ""
+
+_log_fmt = logging.Formatter("%(levelname)s %(message)s")
+logging.root.setLevel(logging.INFO)
+
+# Console handler FIRST and unconditionally. Managed hosts (Azure App Service
+# Log Stream, container platforms) capture stdout — logging only to a file
+# inside the site root made the app look completely silent to them, which is
+# exactly the situation where you most need the logs.
+_sh = logging.StreamHandler(sys.stdout)
+_sh.setLevel(logging.INFO)
+_sh.setFormatter(_log_fmt)
+logging.root.addHandler(_sh)
+
+if _log_file:
+    try:
+        _fh = logging.FileHandler(_log_file, encoding="utf-8")
+        _fh.setLevel(logging.INFO)
+        _fh.setFormatter(_log_fmt)
+        logging.root.addHandler(_fh)
+    except OSError:
+        _log_file = ""
+
+# Now that INFO goes to stdout, the HTTP client libraries would log a line per
+# API call into the host's log stream. Keep them at WARNING so the stream stays
+# readable — and so request URLs are not echoed into shared platform logs.
+for _noisy in ("httpx", "httpcore", "openai", "urllib3", "docling", "PIL"):
+    logging.getLogger(_noisy).setLevel(logging.WARNING)
+
+logger = logging.getLogger("server")
+if not _log_dir:
+    logger.warning("No writable log directory — logging to console only. "
+                   "Feedback capture is disabled.")
+
+HERE        = os.path.dirname(os.path.abspath(__file__))
+WEB_DIR     = os.path.join(HERE, "web")
+MANUAL_EXTS = (".pdf", ".txt")
+EXCEL_EXTS  = (".xlsx", ".xlsm", ".xls", ".csv")
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    """Log which optional components are active, once, at startup.
+
+    Uses the lifespan API rather than the deprecated @app.on_event("startup").
+    """
+    _log_runtime()
+    yield
+
+
+app = FastAPI(title="Damen AMD Job Plan Agent", lifespan=_lifespan)
+
+# session_id → {out_dir, workdir, sections, approved_sections, plans_meta,
+#               vessel, preparer, prefix, mode, n_manuals, _created_at}
+SESSIONS: dict[str, dict] = {}
+
+# session_id → {status: "running"|"done"|"error", msg: str, result: dict|None}
+_PROGRESS: dict[str, dict] = {}
+
+_SESSION_TTL_SECONDS = 86400  # 24 hours
+
+# USAGE is a process-wide tracker. Resetting it unconditionally at the start of
+# every extraction meant a second run wiped the first run's token counts and
+# budget progress mid-flight. Only reset when nothing else is in flight, and
+# always report each run's own delta.
+_USAGE_GUARD = threading.Lock()
+_ACTIVE_EXTRACTIONS = 0
+
+
+def _begin_usage_window(budget: float) -> dict:
+    """Start a run's cost window and return its baseline usage snapshot."""
+    global _ACTIVE_EXTRACTIONS
+    with _USAGE_GUARD:
+        if _ACTIVE_EXTRACTIONS == 0:
+            USAGE.reset()
+        _ACTIVE_EXTRACTIONS += 1
+        set_cost_budget(budget)
+        return USAGE.snapshot()
+
+
+def _end_usage_window() -> None:
+    global _ACTIVE_EXTRACTIONS
+    with _USAGE_GUARD:
+        _ACTIVE_EXTRACTIONS = max(0, _ACTIVE_EXTRACTIONS - 1)
+
+
+def _usage_delta(baseline: Optional[dict]) -> dict:
+    """Usage attributable to this run (total minus the baseline it started from)."""
+    now = USAGE.snapshot()
+    if not baseline:
+        return now
+    for key in ("api_calls", "prompt_tokens", "completion_tokens", "total_tokens"):
+        now[key] = max(0, now[key] - baseline.get(key, 0))
+    now["estimated_cost_usd"] = round(
+        max(0.0, now["estimated_cost_usd"] - baseline.get("estimated_cost_usd", 0.0)), 4)
+    return now
+
+
+def _set_progress(sid: str, **fields) -> None:
+    """Replace a session's public progress fields, preserving internal bookkeeping.
+
+    Keys starting with '_' (workdir, created_at) are owned by the cleanup thread
+    and must survive every status transition.
+    """
+    prev = _PROGRESS.get(sid, {})
+    internal = {k: v for k, v in prev.items() if k.startswith("_")}
+    _PROGRESS[sid] = {**internal, **fields}
+
+
+def _discard_workdir(workdir: str) -> None:
+    """Best-effort removal of a session's temp directory."""
+    if workdir and os.path.isdir(workdir):
+        try:
+            shutil.rmtree(workdir, ignore_errors=True)
+        except Exception:
+            pass
+
+
+def _session_cleanup_loop():
+    """Background thread: evict sessions older than TTL and clean their temp dirs."""
+    while True:
+        time.sleep(3600)  # check every hour
+        cutoff = time.time() - _SESSION_TTL_SECONDS
+        expired = [
+            sid for sid, s in list(SESSIONS.items())
+            if s.get("_created_at", 0) < cutoff
+        ]
+        for sid in expired:
+            sess = SESSIONS.pop(sid, None)
+            _PROGRESS.pop(sid, None)
+            if sess:
+                _discard_workdir(sess.get("workdir", ""))
+            logger.info("Session %s expired and cleaned up.", sid)
+
+        # Failed / abandoned extractions never create a SESSIONS entry, so their
+        # progress record and temp dir would otherwise be retained forever.
+        for sid, state in list(_PROGRESS.items()):
+            if sid in SESSIONS:
+                continue
+            if state.get("_created_at", 0) >= cutoff:
+                continue
+            _PROGRESS.pop(sid, None)
+            _discard_workdir(state.get("_workdir", ""))
+            logger.info("Orphaned extraction %s cleaned up.", sid)
+
+
+threading.Thread(target=_session_cleanup_loop, daemon=True).start()
+
+
+# ── Request models ────────────────────────────────────────────────────────────
+
+class ApproveJobsBody(BaseModel):
+    session: str
+    approved_indices: list[int]
+    edits: dict = {}          # {str(original_index): {title, interval, labor, criteria, steps}}
+    manual_jobs: list[dict] = []  # jobs added manually by the engineer in the UI
+
+class FinalizeBody(BaseModel):
+    session: str
+
+class FeedbackEvent(BaseModel):
+    session_id: str
+    job_index: int
+    component_tag: str
+    source_manual: str
+    interval_before: str
+    interval_after: str
+    confidence_before: float = 0.0
+    grounding_verified: Optional[bool] = None
+    judge_flags: list[str] = []
+    fields_changed: list[str] = []
+    was_rejected: bool = False
+
+
+# ── Helpers ───────────────────────────────────────────────────────────────────
+
+def _inner_html(path: str) -> str:
+    try:
+        txt = open(path, encoding="utf-8").read()
+    except Exception:
+        return "<p>Preview unavailable.</p>"
+    i = txt.find("COPY FROM HERE")
+    j = txt.find("-->", i) + 3 if i != -1 else 0
+    k = txt.find("<!-- ", j)
+    return txt[j:k].strip() if (i != -1 and k != -1) else txt
+
+
+def _dry_run_sections(manual_name: str) -> list[PMSection]:
+    jobs = [
+        dict(title="Drain Separator Manually", proc="Drain Condensate from Separator",
+             interval="1 Day(s)", labor="OLM - CHIEF", criteria="Sailing", duration="0.1 hours",
+             source_pages="12",
+             steps=["Drain centrifugal separator manually by unscrewing the valve. In case of "
+                    "an auto drain system see the respective manual.",
+                    "Allow condensate to fully discharge.", "Re-tighten the valve."],
+             safety="", work_type="PM"),
+        dict(title="Inspect Separator Seals", proc="Inspect Separator Seals",
+             interval="Every 250 running hours", labor="OLM - CHIEF", criteria="Sailing",
+             duration="0.5 hours", source_pages="23-25",
+             steps=["Stop and isolate the separator.", "Inspect the seals for wear and leakage.",
+                    "Replace seals if damaged.", "Record findings in the maintenance log."],
+             safety="Isolate the equipment before opening.", work_type="PM"),
+        dict(title="Annual Separator Overhaul", proc="Annual Overhaul", interval="Annually",
+             labor="OLM - CHIEF", criteria="In port", duration="3 hours", source_pages="47",
+             steps=["Open the separator housing.", "Clean all internal components.",
+                    "Replace wear parts as per the spare-parts list.",
+                    "Reassemble and function-test the separator."],
+             safety="Hot-work permit required if applicable.", work_type="PM"),
+    ]
+    return [PMSection(
+        component_tag="SEP-01", component_name="Static Separator", supplier="Hypersep",
+        source_manual=manual_name, section_title=j["proc"], interval=j["interval"],
+        tasks=j["steps"], safety_notes=j["safety"], tools_required="",
+        estimated_duration=j["duration"], raw_excerpt="[DRY RUN]", title=j["title"],
+        procedure_title=j["proc"], labor=j["labor"], criteria=j["criteria"],
+        work_type=j["work_type"], source_pages=j.get("source_pages", "")) for j in jobs]
+
+
+def _low_confidence_fields(sec: PMSection) -> list[str]:
+    """Fields the engineer should verify against the manual before approving.
+
+    Every entry corresponds to a concrete weakness in the extraction, so the
+    'Verify' filter in the review UI only surfaces jobs that genuinely need a
+    second look:
+      interval  — no verbatim interval quote, or the value is unschedulable
+      tasks     — one-step procedure, or the quotes could not be grounded
+      duration  — guidelines say only fill when explicitly stated; the model
+                  sometimes estimates it anyway
+      source    — no traceable page reference back into the manual
+    """
+    flags: list[str] = []
+    excerpts = getattr(sec, "field_excerpts", {}) or {}
+
+    if not excerpts.get("interval") or sec.interval in ("As Required", "", "Unspecified"):
+        flags.append("interval")
+    if len(sec.tasks) <= 1 or getattr(sec, "grounding_verified", None) is False:
+        flags.append("tasks")
+    if sec.estimated_duration:
+        flags.append("duration")
+    if not (getattr(sec, "source_pages", "") or ""):
+        flags.append("source")
+    return flags
+
+
+def _section_to_job_summary(i: int, sec: PMSection) -> dict:
+    """Compact dict shown to the user for review."""
+    spare = getattr(sec, "spare_parts", []) or []
+    return {
+        "index": i,
+        "tag": sec.component_tag,
+        "component": sec.component_name,
+        "title": sec.title or sec.section_title,
+        "interval": sec.interval,
+        "labor": sec.labor,
+        "criteria": sec.criteria,
+        "work_type": getattr(sec, "work_type", "PM"),
+        "n_steps": len(sec.tasks),
+        "tasks": list(sec.tasks),
+        # ── detailed fields ──────────────────────────────────
+        "safety_notes":  sec.safety_notes or "",
+        "cautions":      getattr(sec, "cautions", "") or "",
+        "notes":         getattr(sec, "notes", "") or "",
+        "tools_required": sec.tools_required or "",
+        "spare_parts":   spare,
+        "source_pages":   getattr(sec, "source_pages", "") or "",
+        "field_pages":    getattr(sec, "field_pages", {}) or {},
+        "field_excerpts": getattr(sec, "field_excerpts", {}) or {},
+        "raw_excerpt":    getattr(sec, "raw_excerpt", "") or "",
+        # ── flags (keep for backward compat) ────────────────
+        "has_warning":     bool(sec.safety_notes),
+        "has_cautions":    bool(getattr(sec, "cautions", "")),
+        "has_spare_parts": bool(spare),
+        "source_manual":   sec.source_manual,
+        "low_confidence":  _low_confidence_fields(sec),
+        "grounding_verified": getattr(sec, "grounding_verified", None),
+        "judge_flags":       getattr(sec, "judge_flags", []) or [],
+        # ── extraction confidence (computed in step2, previously never sent) ──
+        "confidence":        round(float(getattr(sec, "confidence", 0.0) or 0.0), 2),
+        "confidence_reason": getattr(sec, "confidence_reason", "") or "",
+        "needs_review":      bool(getattr(sec, "needs_review", False)),
+        # ── Round 6 fields ───────────────────────────────────
+        "step_types":        getattr(sec, "step_types", []) or [],
+        "requires_isolation": getattr(sec, "requires_isolation", False),
+        "isolation_type":    getattr(sec, "isolation_type", "") or "",
+        "phase_1_interval":  getattr(sec, "phase_1_interval", "") or "",
+        "interval_conjunction": getattr(sec, "interval_conjunction", "") or "",
+        "source_language":   getattr(sec, "source_language", "") or "",
+    }
+
+
+# ── Routes ────────────────────────────────────────────────────────────────────
+
+@app.get("/", response_class=HTMLResponse)
+def index():
+    with open(os.path.join(WEB_DIR, "index.html"), encoding="utf-8") as f:
+        return f.read()
+
+
+@app.post("/api/extract")
+async def extract(
+    files:            list[UploadFile] = File(default=[]),
+    vessel:           str = Form(""),
+    preparer:         str = Form(""),
+    docnum:           str = Form(""),
+    dry_run:          str = Form("true"),
+    api_key:          str = Form(""),
+    azure_endpoint:   str = Form(""),
+    azure_deployment: str = Form(""),
+    max_cost:         str = Form("0"),
+):
+    """Step 1: extract PM jobs from uploaded manuals and return them for user review."""
+    sid     = uuid.uuid4().hex[:12]
+    workdir = tempfile.mkdtemp(prefix=f"damen_{sid}_")
+    man_dir = os.path.join(workdir, "manuals"); os.makedirs(man_dir, exist_ok=True)
+    out_dir = os.path.join(workdir, "output");  os.makedirs(out_dir, exist_ok=True)
+
+    manuals: list[str] = []
+    excel_path: str | None = None
+    for up in files:
+        name = os.path.basename(up.filename or "file")
+        ext  = os.path.splitext(name)[1].lower()
+        if ext in MANUAL_EXTS:
+            path = os.path.join(man_dir, name)
+            with open(path, "wb") as fh:
+                shutil.copyfileobj(up.file, fh)
+            manuals.append(path)
+        elif ext in EXCEL_EXTS:
+            path = os.path.join(workdir, name)
+            with open(path, "wb") as fh:
+                shutil.copyfileobj(up.file, fh)
+            excel_path = path
+        else:
+            # consume unrecognised file bodies so FastAPI doesn't error
+            await up.read()
+
+    if not manuals:
+        raise HTTPException(400, "Please upload at least one manual (PDF or TXT).")
+
+    key      = (api_key or "").strip()          or os.environ.get("AZURE_OPENAI_API_KEY", "")
+    endpoint = (azure_endpoint or "").strip()   or os.environ.get("AZURE_OPENAI_ENDPOINT", "")
+    deploy   = (azure_deployment or "").strip() or os.environ.get("AZURE_OPENAI_DEPLOYMENT", "gpt-4.1")
+
+    asked_for_dry = str(dry_run).lower() in ("1", "true", "yes", "on")
+    # Never silently downgrade an explicit Live request to demo data. Demo mode
+    # returns three hardcoded separator jobs; served in response to "Live AI" on
+    # a deployment with a missing credential, they look like genuine extraction
+    # results and can be turned into job plans. Fail loudly instead.
+    if not asked_for_dry and not (key and endpoint):
+        missing = [n for n, v in (("AZURE_OPENAI_API_KEY", key),
+                                  ("AZURE_OPENAI_ENDPOINT", endpoint)) if not v]
+        raise HTTPException(
+            400,
+            "Live AI mode was requested but the Azure OpenAI credentials are not "
+            f"configured on the server (missing: {', '.join(missing)}). Set them as "
+            "application settings and restart, or switch to Demo mode. "
+            "Check /api/health to see what the server has."
+        )
+    use_dry = asked_for_dry
+    vessel   = vessel.strip()   or "[Vessel Name]"
+    preparer = preparer.strip() or "AMD AI Agent"
+    prefix   = docnum.strip()   or f"AMD-JP-{date.today().strftime('%Y%m%d')}"
+
+    # _workdir / _created_at let the cleanup thread reclaim the temp directory
+    # even when extraction fails before a SESSIONS entry is created.
+    # _cancel lets POST /api/cancel/{sid} stop a run that is still going.
+    cancel_event = threading.Event()
+    _PROGRESS[sid] = {
+        "status": "running", "msg": "Starting extraction…",
+        "_workdir": workdir, "_created_at": time.time(),
+        "_cancel": cancel_event,
+    }
+
+    # Capture all locals the thread needs before returning
+    _sid, _manuals, _excel = sid, list(manuals), excel_path
+    _key, _ep, _dep = key, endpoint, deploy
+    _dry, _vessel, _prep, _pfx = use_dry, vessel, preparer, prefix
+    _out, _wdir, _n = out_dir, workdir, len(manuals)
+    try:
+        _budget = float(str(max_cost).strip()) if str(max_cost or "").strip() else 0.0
+        if _budget < 0:
+            _budget = 0.0
+    except ValueError:
+        _budget = 0.0
+
+    def _bg():
+        baseline: Optional[dict] = None
+        try:
+            manual_warnings: list[str] = []
+            not_covered: list[dict] = []
+
+            if _dry:
+                _PROGRESS[_sid]["msg"] = "Generating sample data…"
+                sections = _dry_run_sections(os.path.basename(_manuals[0]))
+            else:
+                baseline = _begin_usage_window(_budget)
+
+                def _cb(msg, **kw):
+                    state = _PROGRESS.get(_sid)
+                    if state is not None:
+                        state.update({"msg": msg, **kw})
+
+                sections = extract_pm_sections_auto(
+                    _manuals, api_key=_key,
+                    azure_endpoint=_ep, azure_deployment=_dep,
+                    progress_callback=_cb,
+                    cancel_event=cancel_event,
+                )
+                # extract_manual_text memoises per file, so this reads the parse
+                # results already produced during extraction rather than
+                # re-running pdfplumber/Docling/OCR over every manual again.
+                from agent.step2_analyze_manuals import extract_manual_text
+                for mp in _manuals:
+                    try:
+                        if "likely_scanned" in extract_manual_text(mp).warnings:
+                            manual_warnings.append(
+                                f"{os.path.basename(mp)} appears to be a scanned PDF — "
+                                "OCR is recommended for best results."
+                            )
+                    except Exception:
+                        pass
+
+            if not sections:
+                scan_hint = any("likely_scanned" in w for w in manual_warnings)
+                if scan_hint:
+                    reason = "The PDF appears to be a scanned document with no text layer — OCR is required."
+                else:
+                    reason = (
+                        "The AI found no preventive-maintenance procedures in any of the uploaded files. "
+                        "This usually means: (1) the document is a product specification sheet rather than "
+                        "a maintenance/service manual — try uploading the service manual instead, "
+                        "(2) the PDF is scanned and needs OCR, or "
+                        "(3) the deployment name is wrong — check that the Deployment field matches "
+                        "your Azure resource (e.g. 'gpt-4.1'). "
+                        "If you uploaded multiple files, check the progress log — it shows which specific "
+                        "file had no PM content."
+                    )
+                _set_progress(_sid, status="error",
+                              msg=f"No preventive-maintenance content found. {reason}")
+                return
+
+            # Compare against Excel component list to find not-covered tags
+            if _excel and not _dry:
+                try:
+                    from agent.step1_parse_excel import parse_excel
+                    components = parse_excel(_excel)
+                    covered = {s.component_tag.upper() for s in sections}
+                    not_covered = [
+                        {"tag": c.tag_number, "name": c.component_name, "supplier": c.supplier}
+                        for c in components
+                        if c.tag_number.upper() not in covered
+                    ]
+                except Exception as exc:
+                    logger.warning("Could not parse Excel for coverage check: %s", exc)
+
+            SESSIONS[_sid] = {
+                "out_dir": _out, "workdir": _wdir,
+                "sections": sections, "approved_sections": [], "plans_meta": [],
+                "vessel": _vessel, "preparer": _prep, "prefix": _pfx,
+                "mode": "dry" if _dry else "live",
+                "n_manuals": _n,
+                "azure_key": _key, "azure_endpoint": _ep, "azure_deployment": _dep,
+                "_created_at": time.time(),
+            }
+            _set_progress(
+                _sid,
+                status="done",
+                msg=f"Found {len(sections)} job(s) — ready to review",
+                result={
+                    "session":     _sid,
+                    "mode":        "dry" if _dry else "live",
+                    "vessel":      _vessel,
+                    "warnings":    manual_warnings,
+                    "not_covered": not_covered,
+                    "jobs":        [_section_to_job_summary(i, s) for i, s in enumerate(sections)],
+                    "telemetry":   None if _dry else _usage_delta(baseline),
+                },
+            )
+        except ExtractionCancelled:
+            logger.info("Extraction %s cancelled by the user.", _sid)
+            _set_progress(_sid, status="error", msg="Extraction cancelled.",
+                          cancelled=True, telemetry=_usage_delta(baseline))
+            _discard_workdir(_wdir)
+        except CostLimitExceeded as exc:
+            logger.warning("Cost limit hit during extraction: %s", exc)
+            _set_progress(_sid, status="error", msg=f"Cost limit reached: {exc}",
+                          telemetry=_usage_delta(baseline))
+        except Exception as exc:
+            logger.exception("Background extraction failed")
+            _set_progress(_sid, status="error", msg=str(exc))
+        finally:
+            if not _dry:
+                _end_usage_window()
+
+    threading.Thread(target=_bg, daemon=True).start()
+    return JSONResponse({"session": sid, "status": "running"})
+
+
+@app.get("/api/status/{sid}")
+async def extraction_status(sid: str):
+    """Poll this endpoint every 2 s after POSTing to /api/extract."""
+    state = _PROGRESS.get(sid)
+    if not state:
+        raise HTTPException(404, "Session not found.")
+    # Strip internal bookkeeping keys (workdir path, created_at) from the response.
+    return JSONResponse({k: v for k, v in state.items() if not k.startswith("_")})
+
+
+@app.post("/api/cancel/{sid}")
+async def cancel_extraction(sid: str):
+    """Ask an in-flight extraction to stop.
+
+    Cancellation is cooperative — the worker checks the flag at stage boundaries
+    and between pages — so a run typically stops within a few seconds rather
+    than instantly. Without this the only way to stop a long run was to restart
+    the whole app, and closing the browser tab left it burning CPU and API spend.
+    """
+    state = _PROGRESS.get(sid)
+    if not state:
+        raise HTTPException(404, "Session not found.")
+    if state.get("status") != "running":
+        return JSONResponse({"ok": True, "note": "not running",
+                             "status": state.get("status")})
+    event = state.get("_cancel")
+    if event is None:
+        raise HTTPException(409, "This extraction cannot be cancelled.")
+    event.set()
+    state["msg"] = "Cancelling…"
+    logger.info("Cancellation requested for extraction %s", sid)
+    return JSONResponse({"ok": True, "status": "cancelling"})
+
+
+@app.post("/api/generate-docs")
+async def generate_docs(body: ApproveJobsBody):
+    """Step 2: generate Word .docx for the user-approved jobs only."""
+    sess = SESSIONS.get(body.session)
+    if not sess:
+        raise HTTPException(404, "Session not found or expired.")
+
+    all_sections = sess["sections"]
+    approved = []
+    for i in body.approved_indices:
+        if not (0 <= i < len(all_sections)):
+            continue
+        # Deep copy so edits to mutable fields (spare_parts, tasks, figure_b64)
+        # never bleed back into the session's original sections list.
+        sec = copy.deepcopy(all_sections[i])
+        edit = body.edits.get(str(i), {})
+        if edit.get("title"):
+            new_title = edit["title"].strip()
+            sec.title = new_title
+            # Keep procedure_title in sync so the HTML heading reflects the edit.
+            if not edit.get("procedure_title"):
+                sec.procedure_title = new_title
+        if edit.get("procedure_title"):
+            sec.procedure_title = edit["procedure_title"].strip()
+        if edit.get("interval") is not None and edit["interval"].strip():
+            sec.interval = edit["interval"].strip()
+        if edit.get("labor") is not None:
+            sec.labor = edit["labor"].strip()
+        if edit.get("criteria") is not None:
+            sec.criteria = edit["criteria"].strip()
+        if "steps" in edit:
+            sec.tasks = [s.strip() for s in edit["steps"].split("\n") if s.strip()]
+        if edit.get("safety_notes") is not None:
+            sec.safety_notes = edit["safety_notes"].strip()
+        if edit.get("user_images"):
+            existing = list(getattr(sec, "figure_b64", None) or [])
+            for img in edit["user_images"]:
+                if img.get("b64") and img.get("ext"):
+                    existing.append({"b64": img["b64"], "ext": img["ext"]})
+            sec.figure_b64 = existing
+        approved.append(sec)
+
+    # Append manually-added jobs
+    for mj in body.manual_jobs:
+        steps = [s.strip() for s in mj.get("steps", "").split("\n") if s.strip()]
+        if not steps:
+            continue
+        sec = PMSection(
+            component_tag   = mj.get("tag", "MANUAL").strip() or "MANUAL",
+            component_name  = mj.get("component", "Manual Entry").strip(),
+            supplier        = "",
+            source_manual   = "Manually added",
+            section_title   = mj.get("title", ""),
+            interval        = mj.get("interval", "As Required").strip() or "As Required",
+            tasks           = steps,
+            safety_notes    = "",
+            tools_required  = "",
+            estimated_duration = "",
+            raw_excerpt     = "",
+            title           = mj.get("title", "").strip(),
+            procedure_title = mj.get("title", "").strip(),
+            labor           = mj.get("labor", "").strip(),
+            criteria        = mj.get("criteria", "").strip(),
+            work_type       = mj.get("work_type", "PM").strip() or "PM",
+        )
+        if mj.get("user_images"):
+            sec.figure_b64 = [
+                {"b64": img["b64"], "ext": img["ext"]}
+                for img in mj["user_images"] if img.get("b64")
+            ]
+        approved.append(sec)
+
+    if not approved:
+        raise HTTPException(400, "No jobs selected — please approve at least one.")
+
+    try:
+        result = bundle_docx_only(
+            approved,
+            output_dir=sess["out_dir"],
+            vessel_name=sess["vessel"],
+            prepared_by=sess["preparer"],
+            doc_prefix=sess["prefix"],
+        )
+    except Exception as e:
+        logger.exception("docx generation failed")
+        raise HTTPException(500, f"Document generation failed: {e}")
+
+    sess["approved_sections"] = approved
+    sess["plans_meta"]        = result["plans"]
+
+    return JSONResponse({
+        "session": body.session,
+        "docs": [
+            {
+                "doc_number": p["doc_number"],
+                "title":      p["title"],
+                "tag":        p["tag"],
+                "equipment":  p["equipment"],
+                "interval":   p["interval"],
+                "n_steps":    p["n_steps"],
+                "docx":       p["filename"],
+            }
+            for p in result["plans"]
+        ],
+    })
+
+
+@app.post("/api/generate-html")
+async def generate_html(body: FinalizeBody):
+    """Step 3: generate Maximo HTML + ZIP after user approves the Word documents."""
+    sess = SESSIONS.get(body.session)
+    if not sess:
+        raise HTTPException(404, "Session not found or expired.")
+    if not sess.get("plans_meta"):
+        raise HTTPException(400, "No documents found — run generate-docs first.")
+
+    try:
+        result = finalize_html(
+            sess["approved_sections"],
+            sess["plans_meta"],
+            output_dir=sess["out_dir"],
+            vessel_name=sess["vessel"],
+            prepared_by=sess["preparer"],
+        )
+    except Exception as e:
+        logger.exception("HTML generation failed")
+        raise HTTPException(500, f"HTML generation failed: {e}")
+
+    plans = []
+    for p, sec in zip(result["plans"], sess["approved_sections"]):
+        plans.append({
+            "doc_number":    p["doc_number"], "title": p["title"],
+            "equipment":     p["equipment"],  "tag":   p["tag"],
+            "interval":      p["interval"],   "n_steps": p["n_steps"],
+            "manual":        p["manual"],     "docx": p["filename"],
+            "html_file":     p["html_filename"],
+            "html":          _inner_html(p["html_path"]),
+            "source_pages":  getattr(sec, "source_pages", "") or "",
+            "source_manual": getattr(sec, "source_manual", "") or "",
+            "raw_excerpt":   getattr(sec, "raw_excerpt", "") or "",
+        })
+
+    n_manuals = sess["n_manuals"]
+    return JSONResponse({
+        "session":  body.session,
+        "mode":     sess["mode"],
+        "vessel":   sess["vessel"],
+        "preparer": sess["preparer"],
+        "metrics": {
+            "manuals":     n_manuals,
+            "jobs":        len(plans),
+            "steps":       sum(p["n_steps"] for p in plans),
+            "hours_saved": max(n_manuals, 1) * 7,
+        },
+        "plans": plans,
+        "zip":   "job_plans.zip",
+        "index": "index.html",
+    })
+
+
+@app.post("/api/feedback")
+async def record_feedback(event: FeedbackEvent):
+    """Record an engineer edit or rejection event to the persistent feedback log.
+
+    Each event is appended as a JSON line to logs/feedback.jsonl so patterns can
+    be analysed over time (which jobs are routinely edited, which confidence levels
+    correlate with edits, which manual types need better examples).
+    """
+    # Only record feedback for sessions we recognise to avoid polluting the log
+    # with stale or replayed events from expired sessions.
+    if event.session_id and event.session_id not in SESSIONS:
+        logger.debug("Feedback ignored for unknown session %s", event.session_id)
+        return {"ok": True, "note": "session_unknown"}
+
+    record = {
+        "timestamp": datetime.now().isoformat(),
+        **event.model_dump(),
+    }
+    if _FEEDBACK_PATH:
+        try:
+            with open(_FEEDBACK_PATH, "a", encoding="utf-8") as f:
+                f.write(json.dumps(record, ensure_ascii=False) + "\n")
+        except OSError as e:
+            logger.warning("Could not write feedback: %s", e)
+
+    # Wire interval corrections into FeedbackPatchStore so future extractions
+    # of the same equipment type benefit from the correction.
+    if (event.interval_before != event.interval_after
+            and "interval" in (event.fields_changed or [])):
+        try:
+            sess = SESSIONS.get(event.session_id, {})
+            sections = sess.get("sections", [])
+            section = next(
+                (s for s in sections
+                 if (s.component_tag if hasattr(s, "component_tag")
+                     else s.get("component_tag")) == event.component_tag),
+                None,
+            )
+            equipment_class = ""
+            if section:
+                equipment_class = (
+                    section.component_name if hasattr(section, "component_name")
+                    else section.get("component_name", "")
+                ) or ""
+            get_patch_store().record_correction(
+                equipment_class=equipment_class,
+                component_tag=event.component_tag,
+                field="interval",
+                wrong_value=event.interval_before,
+                correct_value=event.interval_after,
+                manual_sid=event.session_id,
+            )
+        except Exception as exc:
+            logger.debug("Could not record interval correction: %s", exc)
+
+    return {"ok": True}
+
+
+@app.get("/api/feedback/summary")
+async def feedback_summary():
+    """Return aggregate patterns from the feedback log for tooling/analysis."""
+    if not _FEEDBACK_PATH or not os.path.isfile(_FEEDBACK_PATH):
+        return {"total_events": 0, "patterns": []}
+    events = []
+    with open(_FEEDBACK_PATH, encoding="utf-8") as f:
+        for line in f:
+            try:
+                events.append(json.loads(line))
+            except json.JSONDecodeError:
+                pass
+    # Aggregate: which fields are most commonly edited, grouped by confidence band
+    from collections import defaultdict, Counter
+    field_counts: Counter = Counter()
+    conf_bands: dict = defaultdict(int)
+    unverified_edits = 0
+    for ev in events:
+        for field in ev.get("fields_changed", []):
+            field_counts[field] += 1
+        conf = ev.get("confidence_before", 0)
+        band = f"{int(conf * 10) * 10}-{int(conf * 10) * 10 + 10}%"
+        conf_bands[band] += 1
+        if ev.get("grounding_verified") is False:
+            unverified_edits += 1
+    return {
+        "total_events": len(events),
+        "most_edited_fields": field_counts.most_common(10),
+        "edits_by_confidence_band": dict(conf_bands),
+        "unverified_jobs_edited": unverified_edits,
+    }
+
+
+@app.get("/api/file/{sid}/{name}")
+def get_file(sid: str, name: str):
+    sess = SESSIONS.get(sid)
+    if not sess:
+        raise HTTPException(404, "Session expired — please generate again.")
+    safe = os.path.basename(name)
+    path = os.path.join(sess["out_dir"], safe)
+    if not os.path.isfile(path):
+        raise HTTPException(404, "File not found.")
+    return FileResponse(path, filename=safe)
+
+
+@app.get("/api/manual/{sid}/{name}")
+def get_manual(sid: str, name: str):
+    """Serve an uploaded source PDF so the frontend can open it for reference."""
+    sess = SESSIONS.get(sid)
+    if not sess:
+        raise HTTPException(404, "Session expired.")
+    safe = os.path.basename(name)
+    path = os.path.join(sess["workdir"], "manuals", safe)
+    if not os.path.isfile(path):
+        raise HTTPException(404, "Manual not found.")
+    def _iter():
+        with open(path, "rb") as f:
+            while chunk := f.read(65536):
+                yield chunk
+    return StreamingResponse(
+        _iter(),
+        media_type="application/pdf",
+        headers={"Content-Disposition": f"inline; filename=\"{safe}\""},
+    )
+
+
+def _runtime_report() -> dict:
+    """Which optional components are actually active in this deployment.
+
+    Every optional component degrades silently, which makes a slow or
+    low-quality run hard to diagnose remotely — you cannot tell from the outside
+    whether Docling is installed, whether OCR is possible, or whether the real
+    Damen guidelines were loaded. This reports it explicitly.
+    """
+    from agent.config import CONFIG
+
+    def _installed(module: str) -> bool:
+        import importlib.util
+        try:
+            return importlib.util.find_spec(module) is not None
+        except Exception:
+            return False
+
+    docling_installed = _installed("docling")
+    return {
+        "azure_configured": bool(os.environ.get("AZURE_OPENAI_API_KEY")
+                                 and os.environ.get("AZURE_OPENAI_ENDPOINT")),
+        "azure_deployment": os.environ.get("AZURE_OPENAI_DEPLOYMENT", "gpt-4.1"),
+        "docling_installed": docling_installed,
+        "docling_enabled": bool(docling_installed and CONFIG.enable_docling),
+        "pymupdf_installed": _installed("fitz"),
+        "ocr_installed": _installed("ocrmypdf"),
+        "translator_configured": bool(os.environ.get("AZURE_TRANSLATOR_KEY")),
+        "guidelines_docx_loaded": os.path.isfile(os.path.join(
+            HERE, "guidelines", "Create maintenance tasks Guidelines_Maximo 2.0.docx")),
+        "ai_cache_enabled": CONFIG.cache_enabled,
+        "max_workers": CONFIG.max_workers,
+        "max_cost_usd": CONFIG.max_cost_usd,
+    }
+
+
+@app.get("/api/health")
+def health():
+    """Liveness plus the active optional-component report (see _runtime_report)."""
+    return JSONResponse({"status": "ok", "runtime": _runtime_report()})
+
+
+def _log_runtime():
+    rep = _runtime_report()
+    logger.info("── Damen AMD agent runtime ──")
+    for key, val in rep.items():
+        logger.info("   %-24s %s", key, val)
+    if not rep["azure_configured"]:
+        logger.warning("   Azure OpenAI is NOT configured — only Demo mode will work.")
+    if rep["docling_enabled"]:
+        logger.warning(
+            "   Docling is ACTIVE. It loads a PyTorch model (~20s+ on a fast machine, "
+            "far longer on a constrained host) and downloads ~500MB of weights on "
+            "first use. Set AMD_ENABLE_DOCLING=false if extraction is slow.")
+    logger.info("─────────────────────────────")
+
+
+if os.path.isdir(WEB_DIR):
+    app.mount("/web", StaticFiles(directory=WEB_DIR), name="web")
+
+_ASSETS_DIR = os.path.join(HERE, "assets")
+if os.path.isdir(_ASSETS_DIR):
+    app.mount("/assets", StaticFiles(directory=_ASSETS_DIR), name="assets")
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    # Hosts such as Azure App Service assign the port via $PORT and expect the
+    # app to bind it; hardcoding 7860 makes the site unreachable there.
+    port = int(os.environ.get("PORT") or os.environ.get("WEBSITES_PORT") or 7860)
+
+    # Bind loopback by default so a laptop does not expose uploaded supplier
+    # manuals and generated job plans to the whole network. Managed hosts need
+    # 0.0.0.0 to receive traffic from their front end, so bind it automatically
+    # when running on one, or set AMD_HOST explicitly.
+    on_managed_host = bool(os.environ.get("WEBSITE_SITE_NAME"))  # set by App Service
+    host = os.environ.get("AMD_HOST") or ("0.0.0.0" if on_managed_host else "127.0.0.1")
+
+    logger.info("Starting Damen AMD agent on http://%s:%d", host, port)
+    if host == "127.0.0.1":
+        logger.info("Bound to loopback only. Set AMD_HOST=0.0.0.0 to expose on the network.")
+
+    # NOTE: sessions and extraction progress are held in memory, so this app must
+    # run as a SINGLE worker process. With more than one worker, status polls
+    # land on a process that has never heard of the session and return 404.
+    uvicorn.run(app, host=host, port=port, log_level="warning")

@@ -1,0 +1,43 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "damen-amd-agent"
+version = "0.2.0"
+description = "Damen AI Maintenance Agent — turns supplier manuals into Maximo preventive-maintenance job plans."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "openai>=1.0.0",
+    "python-dotenv",
+    "openpyxl",
+    "pdfplumber",
+    "python-docx",
+    "fpdf2",
+    "pandas",
+    "pymupdf",
+    "fastapi",
+    "uvicorn[standard]",
+    "python-multipart",
+]
+
+[project.optional-dependencies]
+# Merged-cell / spanning-header table extraction. Without it the pipeline falls
+# back to pdfplumber tables, which linearise complex maintenance schedules badly.
+tables = ["docling"]
+ocr = ["ocrmypdf"]
+dev = ["pytest>=7.0"]
+
+[project.scripts]
+damen-amd = "run_agent:run"
+
+[tool.setuptools]
+py-modules = ["run_agent", "server"]
+
+[tool.setuptools.packages.find]
+include = ["agent*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
