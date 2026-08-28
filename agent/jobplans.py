@@ -397,8 +397,18 @@ def generate_job_plan_doc(sec, output_path: str, vessel_name: str,
         _blue_heading(doc, "Damen Clarification")
         _body(doc, sec.damen_clarification)
 
-    # Spare parts / Special tools — only when parts are listed
+    # Special tools — extracted, editable, and previously dropped on the floor:
+    # the section heading promised "Special tools" but only parts were rendered.
+    tools = getattr(sec, "tools_required", "") or ""
     spare_parts = getattr(sec, "spare_parts", []) or []
+    if tools and not spare_parts:
+        _blue_heading(doc, "Special tools")
+        _body(doc, tools)
+    elif tools:
+        _blue_heading(doc, "Special tools required")
+        _body(doc, tools)
+
+    # Spare parts / Special tools — only when parts are listed
     if spare_parts:
         _blue_heading(doc, "Spare parts / Special tools")
         # IFS and supplier numbers are only shown when something actually
@@ -571,6 +581,12 @@ def _longdesc_html(sec, steps, doc_number, title) -> str:
             )
 
     spare_parts = getattr(sec, "spare_parts", []) or []
+    # Special tools — same omission as the .docx: extracted and editable, but
+    # never shown to the technician who has to fetch them.
+    tools = getattr(sec, "tools_required", "") or ""
+    if tools:
+        parts += [h3("Special tools required"), p(tools)]
+
     if spare_parts:
         # Only render part-number columns that actually carry values (see
         # _spare_part_columns) so the table does not advertise missing data.

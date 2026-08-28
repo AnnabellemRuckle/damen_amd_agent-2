@@ -2426,8 +2426,20 @@ def _call_with_retry(client: OpenAI, messages: list,
                 kwargs["top_logprobs"] = 3
             response = _create_completion(client, deployment, **kwargs)
             u = response.usage
-            logger.info(f"  Tokens — prompt: {u.prompt_tokens}, "
+            logger.info(f"  Tokens - prompt: {u.prompt_tokens}, "
                         f"completion: {u.completion_tokens}, total: {u.total_tokens}")
+            # A truncated response parses to zero jobs and the run then reports
+            # "no maintenance content found", which sends the engineer looking
+            # at the manual instead of at the token ceiling. Reasoning models
+            # spend part of this budget on reasoning, so the ceiling binds
+            # sooner than the visible output length suggests.
+            if getattr(response.choices[0], "finish_reason", "") == "length":
+                logger.warning(
+                    "  Response hit the %d-token ceiling and was truncated - "
+                    "jobs will be lost. Raise AZURE_OPENAI_MAX_TOKENS.",
+                    CONFIG.max_completion_tokens)
+                if out_meta is not None:
+                    out_meta["truncated"] = True
             USAGE.add(u.prompt_tokens, u.completion_tokens, u.total_tokens)
             # Populate logprob entropy in out_meta when available.
             if out_meta is not None:

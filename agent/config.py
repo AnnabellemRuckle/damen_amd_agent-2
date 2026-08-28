@@ -51,7 +51,10 @@ class Config:
     api_key: str = ""
     endpoint: str = ""
     deployment: str = "gpt-4.1"
-    max_completion_tokens: int = 8192
+    # Reasoning models count their reasoning against this budget, so a value
+    # tuned for a plain completion model truncates the JSON and silently
+    # loses jobs. Measured: a 24-job manual used 7.3k of an 8k ceiling.
+    max_completion_tokens: int = 16384
 
     # ── Azure Translator (optional) ──────────────────────────────────────────
     translator_key: str = ""
@@ -133,7 +136,7 @@ class Config:
             api_key=os.environ.get("AZURE_OPENAI_API_KEY", ""),
             endpoint=os.environ.get("AZURE_OPENAI_ENDPOINT", ""),
             deployment=os.environ.get("AZURE_OPENAI_DEPLOYMENT", "gpt-4.1"),
-            max_completion_tokens=_env_int("AZURE_OPENAI_MAX_TOKENS", 8192),
+            max_completion_tokens=_env_int("AZURE_OPENAI_MAX_TOKENS", 16384),
             translator_key=os.environ.get("AZURE_TRANSLATOR_KEY", ""),
             translator_endpoint=os.environ.get("AZURE_TRANSLATOR_ENDPOINT", ""),
             price_input_per_1k=_env_float("AZURE_OPENAI_PRICE_INPUT", 0.002),

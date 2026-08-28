@@ -103,3 +103,14 @@ Before extraction starts, the sidebar shows the page count, how many AI passes
 the manual needs and what it will cost. Page counts are read from the PDF in the
 browser with pdf.js, so the estimate needs no upload and costs nothing. If the
 manual needs more passes than the cap allows, the estimate says so explicitly.
+
+## Token ceiling
+
+`AZURE_OPENAI_MAX_TOKENS` defaults to **16384**. Reasoning deployments spend part
+of that budget on reasoning before producing any output, so a ceiling tuned for a
+plain completion model truncates the JSON mid-array. The response then parses to
+zero jobs and the run reports "no maintenance content found" — blaming the manual
+rather than the ceiling.
+
+Measured on a real 24-job manual: 7,324 completion tokens against an 8,192 limit.
+A truncated response is now logged explicitly and names the setting to raise.

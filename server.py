@@ -463,6 +463,12 @@ def _low_confidence_fields(sec: PMSection) -> list[str]:
         flags.append("duration")
     if not (getattr(sec, "source_pages", "") or ""):
         flags.append("source")
+    # An interval outside the Maximo value list (e.g. a manual that says
+    # "every 3000 hours") is kept rather than mangled, but Maximo will not
+    # accept it as-is, so the engineer has to map it before import.
+    from agent.step2_analyze_manuals import _CANONICAL_INTERVALS
+    if sec.interval and sec.interval not in _CANONICAL_INTERVALS             and "interval" not in flags:
+        flags.append("interval_not_maximo")
     return flags
 
 

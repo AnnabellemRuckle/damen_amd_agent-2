@@ -1451,3 +1451,76 @@ def test_scanned_pdf_is_read_via_ocr(tmp_path):
     assert "separator" in low and "250" in low
     assert "likely_scanned" not in manual.warnings, \
         "a successfully OCR'd manual must not stay flagged as unreadable"
+
+
+# ── Found by a live run against a real manual ────────────────────────────────
+
+def test_required_tools_reach_the_generated_documents(tmp_path):
+    """tools_required was extracted, editable and stored — and rendered nowhere.
+    The section heading even promised 'Special tools' while showing only parts,
+    so a technician never saw which tools to fetch."""
+    from docx import Document
+    from agent.jobplans import generate_job_plan_doc, _longdesc_html
+    sec = _section(tools_required="Bore gauge, torque wrench")
+    sec.title = "Measure Cylinder Liners"
+    out = tmp_path / "plan.docx"
+    generate_job_plan_doc(sec, output_path=str(out), vessel_name="MV Test",
+                          prepared_by="AMD", doc_number="AMD-JP-1",
+                          generate_html=False)
+    text = "\n".join(p.text for p in Document(str(out)).paragraphs)
+    assert "Bore gauge, torque wrench" in text, "tools missing from the .docx"
+    assert "Special tools" in text
+
+    html = _longdesc_html(sec, sec.tasks, "AMD-JP-1", sec.title)
+    assert "Bore gauge, torque wrench" in html, "tools missing from the Maximo HTML"
+
+
+def test_tools_render_alongside_spare_parts(tmp_path):
+    from docx import Document
+    from agent.jobplans import generate_job_plan_doc
+    sec = _section(tools_required="Feeler gauge")
+    sec.spare_parts = [{"description": "Seal kit", "quantity": "1"}]
+    out = tmp_path / "both.docx"
+    generate_job_plan_doc(sec, output_path=str(out), vessel_name="V",
+                          prepared_by="P", doc_number="D", generate_html=False)
+    doc = Document(str(out))
+    text = "\n".join(p.text for p in doc.paragraphs)
+    cells = [c.text for t in doc.tables for r in t.rows for c in r.cells]
+    assert "Feeler gauge" in text
+    assert any("Seal kit" in c for c in cells)
+
+
+@pytest.mark.parametrize("interval,flagged", [
+    ("Every 3000 running hours", True),    # real manuals do say this
+    ("Every 750 hours", True),
+    ("Every 250 running hours", False),
+    ("1 Year(s)", False),
+    ("As Required", False),
+])
+def test_intervals_outside_the_maximo_list_are_flagged(interval, flagged):
+    """A manual that says 'every 3000 hours' keeps that value rather than having
+    it mangled, but Maximo will not accept it, so the engineer must see it."""
+    import server
+    sec = _section(interval=interval, source_pages="12",
+                   field_excerpts={"interval": "every 3000 hours"},
+                   grounding_verified=True)
+    flags = server._low_confidence_fields(sec)
+    assert ("interval_not_maximo" in flags) is flagged, flags
+
+
+def test_truncated_completions_are_reported():
+    """A reasoning model spends part of max_completion_tokens on reasoning, so a
+    response can be cut off mid-JSON. That parsed to zero jobs and the run then
+    blamed the manual ('probably a specification sheet')."""
+    import inspect
+    src = inspect.getsource(s2._call_with_retry)
+    assert 'finish_reason' in src and 'length' in src, \
+        "truncated responses are still silent"
+    assert "AZURE_OPENAI_MAX_TOKENS" in src, "the warning must name the fix"
+
+
+def test_token_ceiling_leaves_room_for_reasoning():
+    from agent.config import Config
+    assert Config().max_completion_tokens >= 16384, (
+        "a 24-job manual used 7.3k of an 8k ceiling; reasoning tokens count "
+        "against it, so the old default truncated real extractions")
