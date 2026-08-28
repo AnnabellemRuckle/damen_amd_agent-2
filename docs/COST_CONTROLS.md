@@ -36,10 +36,10 @@ Identical to before any of this work. Roughly **$0.08–0.10** all in.
 | Stage | Calls | Cost |
 |---|---|---|
 | Triage | ≤ 8 | ≤ $0.10 |
-| Extraction | ≤ 3 | ≤ $0.22 |
+| Extraction | ≤ 5 | ≤ $0.37 |
 | Judge | ~1 per 5 jobs | ~$0.01 |
 | Coherence | ≤ 8 jobs × 2 | ≤ $0.02 |
-| **Ceiling** | | **~$0.35** |
+| **Ceiling** | | **~$0.50** |
 
 Before this work the same manual cost about $0.09 — and silently discarded
 everything past the first ~5% of its maintenance content. The extra spend buys
@@ -49,7 +49,7 @@ the rest of the manual.
 
 | Setting | Default | Effect |
 |---|---|---|
-| `AMD_MAX_EXTRACTION_CHUNKS` | `3` | Hard ceiling on extraction passes per manual. **`1` reproduces the old cost exactly**, at the old recall. |
+| `AMD_MAX_EXTRACTION_CHUNKS` | `5` | Hard ceiling on extraction passes per manual. **`1` reproduces the old cost exactly**, at the old recall. |
 | `AMD_MAX_TRIAGE_CHUNKS` | `8` | Ceiling on triage calls. |
 | `AMD_MAX_COHERENCE_SECTIONS` | `8` | Jobs given the coherence check, lowest confidence first. `0` disables it. |
 | `AMD_MAX_COST_USD` | `0` | Hard budget. Checked **before** each pass, so a run aborts rather than overspending. |
@@ -96,3 +96,10 @@ Nothing is dropped silently.
   Cost rises roughly linearly: each pass is about $0.073.
 - **Hard limit per run** → set `AMD_MAX_COST_USD`. It aborts cleanly and reports
   what was spent.
+
+## Pre-run estimate
+
+Before extraction starts, the sidebar shows the page count, how many AI passes
+the manual needs and what it will cost. Page counts are read from the PDF in the
+browser with pdf.js, so the estimate needs no upload and costs nothing. If the
+manual needs more passes than the cap allows, the estimate says so explicitly.

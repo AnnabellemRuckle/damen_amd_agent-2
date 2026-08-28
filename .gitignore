@@ -16,6 +16,8 @@ env/
 logs/
 
 # Generated output (not tracked — produced at runtime)
+output/sessions/
+output/agent_run_report.json
 output/*.docx
 output/*.html
 output/*.pdf
@@ -60,3 +62,8 @@ input/manuals/*
 # Collected feedback and confidence telemetry contain extraction content.
 logs/feedback.jsonl
 logs/confidence_features.jsonl
+
+# Damen internal guidelines document — authoritative source for the
+# extraction rules, but company material that should not be committed.
+guidelines/*
+!guidelines/README.md

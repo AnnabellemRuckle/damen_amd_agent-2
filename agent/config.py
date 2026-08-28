@@ -93,7 +93,8 @@ class Config:
     # passes so its later chapters are not simply discarded. Each pass repeats
     # the ~11.6k-token system prompt, so this is a hard cap on spend per manual:
     # 1 = previous behaviour (one call, later content dropped).
-    max_extraction_chunks: int = 3
+    # Default 5 covers a ~1200-page manual; each pass costs about $0.073.
+    max_extraction_chunks: int = 5
     # Triage reads page headings across the whole document to find the
     # maintenance pages. Each chunk is a cheap call (~$0.013), but on a very
     # large manual they add up, so the number is capped too. Chunks containing
@@ -107,13 +108,23 @@ class Config:
     # exhaust memory on a small host before producing anything.
     max_upload_mb: int = 0
 
+    # ── Durable output ───────────────────────────────────────────────────────
+    # Generated job plans used to live only in a temp directory with a 24-hour
+    # TTL, so download links died on restart and there was no record of what had
+    # been produced. Output is written here instead and survives both.
+    output_dir: str = ""          # defaults to <project_root>/output/sessions
+    # Keep at most this many past runs on disk (0 = keep everything).
+    output_keep_runs: int = 200
+
     # ── Guidelines source ────────────────────────────────────────────────────
     guidelines_path: str = ""
 
     def __post_init__(self):
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         if not self.cache_dir:
-            root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
             self.cache_dir = os.path.join(root, ".cache", "amd")
+        if not self.output_dir:
+            self.output_dir = os.path.join(root, "output", "sessions")
 
     @classmethod
     def load(cls, **overrides) -> "Config":
@@ -137,9 +148,11 @@ class Config:
             embed_figures=_env_bool("AMD_EMBED_FIGURES", True),
             embed_page_renders=_env_bool("AMD_EMBED_PAGE_RENDERS", False),
             max_upload_mb=_env_int("AMD_MAX_UPLOAD_MB", 0),
-            max_extraction_chunks=max(1, _env_int("AMD_MAX_EXTRACTION_CHUNKS", 3)),
+            max_extraction_chunks=max(1, _env_int("AMD_MAX_EXTRACTION_CHUNKS", 5)),
             max_triage_chunks=max(1, _env_int("AMD_MAX_TRIAGE_CHUNKS", 8)),
             max_coherence_sections=max(0, _env_int("AMD_MAX_COHERENCE_SECTIONS", 8)),
+            output_dir=os.environ.get("AMD_OUTPUT_DIR", ""),
+            output_keep_runs=_env_int("AMD_OUTPUT_KEEP_RUNS", 200),
             guidelines_path=os.environ.get("DAMEN_GUIDELINES_PATH", ""),
         )
         for k, v in overrides.items():

@@ -50,8 +50,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from agent.step2_analyze_manuals import (
     extract_pm_sections_auto, PMSection, USAGE, set_cost_budget, CostLimitExceeded,
-    ExtractionCancelled,
+    ExtractionCancelled, _system_prompt_tokens, _find_tesseract,
 )
+from agent.config               import CONFIG
 from agent.jobplans              import bundle_docx_only, finalize_html
 from agent.feedback_patch        import get_patch_store
 
@@ -108,7 +109,11 @@ logging.root.addHandler(_sh)
 
 if _log_file:
     try:
-        _fh = logging.FileHandler(_log_file, encoding="utf-8")
+        # Rotate: an unbounded log fills the disk on a long-running host and
+        # makes the file useless to read.
+        from logging.handlers import RotatingFileHandler
+        _fh = RotatingFileHandler(_log_file, maxBytes=5_000_000, backupCount=3,
+                                  encoding="utf-8")
         _fh.setLevel(logging.INFO)
         _fh.setFormatter(_log_fmt)
         logging.root.addHandler(_fh)
@@ -200,6 +205,122 @@ def _set_progress(sid: str, **fields) -> None:
     _PROGRESS[sid] = {**internal, **fields}
 
 
+_HISTORY_PATH = os.path.join(CONFIG.output_dir, "history.jsonl")
+_HISTORY_LOCK = threading.Lock()
+
+
+def _slug(text: str, maxlen: int = 40) -> str:
+    """Filesystem-safe fragment of a vessel name for the output folder name."""
+    import re as _re
+    s = _re.sub(r"[^A-Za-z0-9._-]+", "-", (text or "").strip()).strip("-")
+    return (s[:maxlen] or "vessel")
+
+
+def _durable_out_dir(sid: str, vessel: str) -> str:
+    """Directory that keeps a run's generated job plans after the session ends.
+
+    Output previously lived in a temp directory with a 24-hour TTL, so download
+    links broke on restart and there was no record of what had been produced.
+    The folder name carries date and vessel so it is readable on disk.
+    """
+    name = f"{date.today().strftime('%Y%m%d')}_{_slug(vessel)}_{sid}"
+    path = os.path.join(CONFIG.output_dir, name)
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def _find_out_dir(sid: str) -> Optional[str]:
+    """Locate a past run's output folder by session id, without a live session."""
+    try:
+        for entry in os.listdir(CONFIG.output_dir):
+            if entry.endswith("_" + sid):
+                full = os.path.join(CONFIG.output_dir, entry)
+                if os.path.isdir(full):
+                    return full
+    except OSError:
+        pass
+    return None
+
+
+def _record_history(entry: dict) -> None:
+    """Append one completed export to the durable history log."""
+    try:
+        os.makedirs(CONFIG.output_dir, exist_ok=True)
+        with _HISTORY_LOCK:
+            with open(_HISTORY_PATH, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except OSError as exc:
+        logger.warning("Could not record run history: %s", exc)
+
+
+def _read_history(limit: int = 100) -> list[dict]:
+    """Most recent completed exports, newest first."""
+    if not os.path.isfile(_HISTORY_PATH):
+        return []
+    rows: list[dict] = []
+    try:
+        with open(_HISTORY_PATH, encoding="utf-8") as fh:
+            for line in fh:
+                try:
+                    rows.append(json.loads(line))
+                except json.JSONDecodeError:
+                    continue
+    except OSError:
+        return []
+    return list(reversed(rows))[:limit]
+
+
+def _prune_old_runs() -> None:
+    """Keep the output directory bounded (oldest folders removed first)."""
+    keep = CONFIG.output_keep_runs
+    if not keep:
+        return
+    try:
+        dirs = [os.path.join(CONFIG.output_dir, d)
+                for d in os.listdir(CONFIG.output_dir)]
+        dirs = [d for d in dirs if os.path.isdir(d)]
+    except OSError:
+        return
+    if len(dirs) <= keep:
+        return
+    for path in sorted(dirs, key=lambda p: os.path.getmtime(p))[:len(dirs) - keep]:
+        shutil.rmtree(path, ignore_errors=True)
+        logger.info("Pruned old run output: %s", os.path.basename(path))
+
+
+def _save_upload(upload, dest: str) -> Optional[int]:
+    """Stream an upload to disk, aborting if it exceeds the configured limit.
+
+    Returns the byte count, or None when the limit was exceeded (the partial
+    file is removed). Checked while streaming rather than after, so an oversized
+    upload cannot fill the disk before being rejected.
+    """
+    limit = CONFIG.max_upload_mb * 1024 * 1024 if CONFIG.max_upload_mb else 0
+    written = 0
+    try:
+        with open(dest, "wb") as fh:
+            while True:
+                chunk = upload.file.read(1 << 20)
+                if not chunk:
+                    break
+                written += len(chunk)
+                if limit and written > limit:
+                    fh.close()
+                    try:
+                        os.unlink(dest)
+                    except OSError:
+                        pass
+                    return None
+                fh.write(chunk)
+    except Exception:
+        try:
+            os.unlink(dest)
+        except OSError:
+            pass
+        raise
+    return written
+
+
 def _discard_workdir(workdir: str) -> None:
     """Best-effort removal of a session's temp directory."""
     if workdir and os.path.isdir(workdir):
@@ -222,6 +343,9 @@ def _session_cleanup_loop():
             sess = SESSIONS.pop(sid, None)
             _PROGRESS.pop(sid, None)
             if sess:
+                # Only the temp workdir (uploaded manuals) is reclaimed here.
+                # Generated job plans live in the durable output directory and
+                # are pruned by count, not by session TTL.
                 _discard_workdir(sess.get("workdir", ""))
             logger.info("Session %s expired and cleaned up.", sid)
 
@@ -256,13 +380,20 @@ class FeedbackEvent(BaseModel):
     job_index: int
     component_tag: str
     source_manual: str
-    interval_before: str
-    interval_after: str
+    interval_before: str = ""
+    interval_after: str = ""
     confidence_before: float = 0.0
     grounding_verified: Optional[bool] = None
     judge_flags: list[str] = []
     fields_changed: list[str] = []
     was_rejected: bool = False
+    # Why a job was rejected — the strongest correction signal available, and
+    # previously discarded entirely because rejections were never reported.
+    rejection_reason: str = ""
+    job_title: str = ""
+    # before/after for every corrected field, not only the interval, so title,
+    # step and safety corrections can be replayed into future extractions too.
+    corrections: dict = {}
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
@@ -403,9 +534,12 @@ async def extract(
 ):
     """Step 1: extract PM jobs from uploaded manuals and return them for user review."""
     sid     = uuid.uuid4().hex[:12]
+    vessel_hint = (vessel or "").strip() or "vessel"
     workdir = tempfile.mkdtemp(prefix=f"damen_{sid}_")
     man_dir = os.path.join(workdir, "manuals"); os.makedirs(man_dir, exist_ok=True)
-    out_dir = os.path.join(workdir, "output");  os.makedirs(out_dir, exist_ok=True)
+    # Generated job plans go to a durable folder, not the temp workdir: the
+    # session's TTL and a server restart must not take the output with them.
+    out_dir = _durable_out_dir(sid, vessel_hint)
 
     manuals: list[str] = []
     rejected: list[str] = []
@@ -415,13 +549,20 @@ async def extract(
         ext  = os.path.splitext(name)[1].lower()
         if ext in MANUAL_EXTS:
             path = os.path.join(man_dir, name)
-            with open(path, "wb") as fh:
-                shutil.copyfileobj(up.file, fh)
+            written = _save_upload(up, path)
+            if written is None:
+                _discard_workdir(workdir)
+                raise HTTPException(
+                    413,
+                    f"{name} exceeds the {CONFIG.max_upload_mb} MB upload limit. "
+                    "Split the manual or raise AMD_MAX_UPLOAD_MB on the server.")
             manuals.append(path)
         elif ext in EXCEL_EXTS:
             path = os.path.join(workdir, name)
-            with open(path, "wb") as fh:
-                shutil.copyfileobj(up.file, fh)
+            if _save_upload(up, path) is None:
+                _discard_workdir(workdir)
+                raise HTTPException(
+                    413, f"{name} exceeds the {CONFIG.max_upload_mb} MB upload limit.")
             excel_path = path
         else:
             # Consume the body so FastAPI doesn't error, but remember the name:
@@ -667,6 +808,8 @@ async def generate_docs(body: ApproveJobsBody):
         # Deep copy so edits to mutable fields (spare_parts, tasks, figure_b64)
         # never bleed back into the session's original sections list.
         sec = copy.deepcopy(all_sections[i])
+        # Remember the source job index for the "fix this job" round trip.
+        setattr(sec, "_source_job_index", i)
         edit = body.edits.get(str(i), {})
         if edit.get("title"):
             new_title = edit["title"].strip()
@@ -683,9 +826,34 @@ async def generate_docs(body: ApproveJobsBody):
         if edit.get("criteria") is not None:
             sec.criteria = edit["criteria"].strip()
         if "steps" in edit:
-            sec.tasks = [s.strip() for s in edit["steps"].split("\n") if s.strip()]
-        if edit.get("safety_notes") is not None:
-            sec.safety_notes = edit["safety_notes"].strip()
+            new_tasks = [s.strip() for s in edit["steps"].split("\n") if s.strip()]
+            # step_types run parallel to tasks; letting them fall out of step
+            # mislabels every later step in the Maximo HTML.
+            if new_tasks != sec.tasks:
+                old_types = list(getattr(sec, "step_types", []) or [])
+                sec.step_types = [
+                    old_types[k] if k < len(old_types) else "PROCEDURE_STEP"
+                    for k in range(len(new_tasks))
+                ]
+            sec.tasks = new_tasks
+        # Free-text fields the engineer can now correct in the review UI. Empty
+        # is a legitimate value ("the manual does not state a duration"), so
+        # these are applied whenever the key is present, not when it is truthy.
+        for field in ("safety_notes", "cautions", "notes", "tools_required",
+                      "estimated_duration"):
+            if edit.get(field) is not None:
+                setattr(sec, field, str(edit[field]).strip())
+        if edit.get("work_type"):
+            wt = str(edit["work_type"]).strip().upper()
+            if wt in ("PM", "IN", "CERT"):
+                sec.work_type = wt
+        if isinstance(edit.get("spare_parts"), list):
+            sec.spare_parts = [
+                {"description": str(p.get("description", "")).strip(),
+                 "quantity": str(p.get("quantity", "")).strip()}
+                for p in edit["spare_parts"]
+                if isinstance(p, dict) and str(p.get("description", "")).strip()
+            ]
         if edit.get("user_images"):
             existing = list(getattr(sec, "figure_b64", None) or [])
             for img in edit["user_images"]:
@@ -753,8 +921,10 @@ async def generate_docs(body: ApproveJobsBody):
                 "interval":   p["interval"],
                 "n_steps":    p["n_steps"],
                 "docx":       p["filename"],
+                # -1 for a manually added job: it has no extracted counterpart.
+                "job_index":  getattr(sec, "_source_job_index", -1),
             }
-            for p in result["plans"]
+            for p, sec in zip(result["plans"], approved)
         ],
     })
 
@@ -795,6 +965,25 @@ async def generate_html(body: FinalizeBody):
         })
 
     n_manuals = sess["n_manuals"]
+
+    # Record the completed export so there is a durable answer to "which job
+    # plans did we produce for this vessel, when, and from which manual?".
+    _record_history({
+        "session":     body.session,
+        "completed_at": datetime.now().isoformat(timespec="seconds"),
+        "vessel":      sess["vessel"],
+        "preparer":    sess["preparer"],
+        "doc_prefix":  sess["prefix"],
+        "mode":        sess["mode"],
+        "manuals":     sorted({p.get("manual", "") for p in plans if p.get("manual")}),
+        "n_manuals":   n_manuals,
+        "n_jobs":      len(plans),
+        "n_steps":     sum(p["n_steps"] for p in plans),
+        "out_dir":     sess["out_dir"],
+        "doc_numbers": [p["doc_number"] for p in plans],
+    })
+    _prune_old_runs()
+
     return JSONResponse({
         "session":  body.session,
         "mode":     sess["mode"],
@@ -804,12 +993,25 @@ async def generate_html(body: FinalizeBody):
             "manuals":     n_manuals,
             "jobs":        len(plans),
             "steps":       sum(p["n_steps"] for p in plans),
-            "hours_saved": max(n_manuals, 1) * 7,
         },
         "plans": plans,
         "zip":   "job_plans.zip",
         "index": "index.html",
     })
+
+
+@app.get("/api/history")
+def get_history(limit: int = 50):
+    """Past exports, newest first — vessel, date, job count and download links.
+
+    Backed by a file on disk rather than the in-memory session table, so it
+    survives restarts and answers what was generated for which vessel.
+    """
+    runs = _read_history(limit=max(1, min(limit, 500)))
+    for run in runs:
+        out_dir = run.get("out_dir") or ""
+        run["available"] = bool(out_dir and os.path.isdir(out_dir))
+    return JSONResponse({"runs": runs, "output_dir": CONFIG.output_dir})
 
 
 @app.post("/api/feedback")
@@ -837,35 +1039,65 @@ async def record_feedback(event: FeedbackEvent):
         except OSError as e:
             logger.warning("Could not write feedback: %s", e)
 
-    # Wire interval corrections into FeedbackPatchStore so future extractions
-    # of the same equipment type benefit from the correction.
-    if (event.interval_before != event.interval_after
-            and "interval" in (event.fields_changed or [])):
-        try:
-            sess = SESSIONS.get(event.session_id, {})
-            sections = sess.get("sections", [])
-            section = next(
-                (s for s in sections
-                 if (s.component_tag if hasattr(s, "component_tag")
-                     else s.get("component_tag")) == event.component_tag),
-                None,
-            )
-            equipment_class = ""
-            if section:
-                equipment_class = (
-                    section.component_name if hasattr(section, "component_name")
-                    else section.get("component_name", "")
-                ) or ""
-            get_patch_store().record_correction(
+    # Replay corrections into FeedbackPatchStore so future extractions of similar
+    # equipment do not repeat the same mistake. Every corrected field counts —
+    # only the interval used to be fed back, so title, step and safety
+    # corrections were logged and then ignored.
+    try:
+        sess = SESSIONS.get(event.session_id, {})
+        sections = sess.get("sections", [])
+        section = next(
+            (s for s in sections
+             if (s.component_tag if hasattr(s, "component_tag")
+                 else s.get("component_tag")) == event.component_tag),
+            None,
+        )
+        equipment_class = ""
+        if section:
+            equipment_class = (
+                section.component_name if hasattr(section, "component_name")
+                else section.get("component_name", "")
+            ) or ""
+
+        corrections = dict(event.corrections or {})
+        # Backwards compatible: older clients only sent the interval pair.
+        if ("interval" in (event.fields_changed or [])
+                and "interval" not in corrections
+                and event.interval_before != event.interval_after):
+            corrections["interval"] = {"before": event.interval_before,
+                                       "after": event.interval_after}
+
+        store = get_patch_store()
+        for field, pair in corrections.items():
+            if not isinstance(pair, dict):
+                continue
+            before = str(pair.get("before", "") or "")
+            after = str(pair.get("after", "") or "")
+            if not after or before == after:
+                continue
+            store.record_correction(
                 equipment_class=equipment_class,
                 component_tag=event.component_tag,
-                field="interval",
-                wrong_value=event.interval_before,
-                correct_value=event.interval_after,
+                field=field,
+                wrong_value=before[:400],
+                correct_value=after[:400],
                 manual_sid=event.session_id,
             )
-        except Exception as exc:
-            logger.debug("Could not record interval correction: %s", exc)
+
+        # A rejection is the strongest signal there is: the engineer is saying
+        # this job should not exist. Record it as a correction of the title so it
+        # is surfaced to later extractions of the same equipment.
+        if event.was_rejected:
+            store.record_correction(
+                equipment_class=equipment_class,
+                component_tag=event.component_tag,
+                field="rejected_job",
+                wrong_value=(event.job_title or event.component_tag)[:200],
+                correct_value=f"DO NOT EXTRACT — {event.rejection_reason or 'rejected by engineer'}",
+                manual_sid=event.session_id,
+            )
+    except Exception as exc:
+        logger.debug("Could not record correction: %s", exc)
 
     return {"ok": True}
 
@@ -887,6 +1119,8 @@ async def feedback_summary():
     field_counts: Counter = Counter()
     conf_bands: dict = defaultdict(int)
     unverified_edits = 0
+    rejections: Counter = Counter()
+    n_rejected = 0
     for ev in events:
         for field in ev.get("fields_changed", []):
             field_counts[field] += 1
@@ -895,21 +1129,31 @@ async def feedback_summary():
         conf_bands[band] += 1
         if ev.get("grounding_verified") is False:
             unverified_edits += 1
+        if ev.get("was_rejected"):
+            n_rejected += 1
+            rejections[ev.get("rejection_reason") or "unspecified"] += 1
     return {
         "total_events": len(events),
         "most_edited_fields": field_counts.most_common(10),
         "edits_by_confidence_band": dict(conf_bands),
         "unverified_jobs_edited": unverified_edits,
+        # Rejections say "this job should not exist" — the most useful signal
+        # for improving extraction, and previously not captured at all.
+        "rejected_jobs": n_rejected,
+        "rejection_reasons": rejections.most_common(10),
     }
 
 
 @app.get("/api/file/{sid}/{name}")
 def get_file(sid: str, name: str):
     sess = SESSIONS.get(sid)
-    if not sess:
-        raise HTTPException(404, "Session expired — please generate again.")
+    # Output is durable, so a download link keeps working after the session has
+    # expired or the server has restarted — previously both returned 404.
+    out_dir = sess["out_dir"] if sess else _find_out_dir(sid)
+    if not out_dir:
+        raise HTTPException(404, "Not found — this run's output is no longer on disk.")
     safe = os.path.basename(name)
-    path = os.path.join(sess["out_dir"], safe)
+    path = os.path.join(out_dir, safe)
     if not os.path.isfile(path):
         raise HTTPException(404, "File not found.")
     return FileResponse(path, filename=safe)
@@ -944,8 +1188,6 @@ def _runtime_report() -> dict:
     whether Docling is installed, whether OCR is possible, or whether the real
     Damen guidelines were loaded. This reports it explicitly.
     """
-    from agent.config import CONFIG
-
     def _installed(module: str) -> bool:
         import importlib.util
         try:
@@ -961,6 +1203,10 @@ def _runtime_report() -> dict:
         "docling_installed": docling_installed,
         "docling_enabled": bool(docling_installed and CONFIG.enable_docling),
         "pymupdf_installed": _installed("fitz"),
+        # OCR now runs Tesseract directly (no ocrmypdf/Ghostscript needed), so
+        # report what actually decides whether a scanned manual can be read.
+        "ocr_available": bool(_find_tesseract()),
+        "ocr_engine": _find_tesseract() or "",
         "ocr_installed": _installed("ocrmypdf"),
         "translator_configured": bool(os.environ.get("AZURE_TRANSLATOR_KEY")),
         "guidelines_docx_loaded": os.path.isfile(os.path.join(
@@ -968,6 +1214,20 @@ def _runtime_report() -> dict:
         "ai_cache_enabled": CONFIG.cache_enabled,
         "max_workers": CONFIG.max_workers,
         "max_cost_usd": CONFIG.max_cost_usd,
+        # Everything the browser needs to estimate a run's cost from local page
+        # counts, without uploading the manual first.
+        "estimate": {
+            "price_input_per_1k": CONFIG.price_input_per_1k,
+            "price_output_per_1k": CONFIG.price_output_per_1k,
+            "system_prompt_tokens": _system_prompt_tokens(),
+            "max_extraction_chunks": CONFIG.max_extraction_chunks,
+            "max_triage_chunks": CONFIG.max_triage_chunks,
+            "chars_per_page": 1800,
+            "chars_per_pass": 100_000,
+            "chars_per_token": 4,
+            "max_completion_tokens": min(CONFIG.max_completion_tokens, 4000),
+        },
+        "output_dir": CONFIG.output_dir,
     }
 
 

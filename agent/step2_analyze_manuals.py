@@ -12,6 +12,7 @@ import time
 import base64
 import hashlib
 import logging
+import shutil
 import difflib
 import subprocess
 import tempfile
@@ -1006,6 +1007,103 @@ def _extract_images_b64(filepath: str, page_indices: list[int],
     return results
 
 
+_TESSERACT_CACHE: dict[str, Optional[str]] = {}
+
+
+def _find_tesseract() -> Optional[str]:
+    """Locate the Tesseract binary, on PATH or in its usual install locations.
+
+    The Windows installer does not add itself to PATH, so a perfectly good OCR
+    engine would otherwise sit unused and every scanned manual would come back
+    empty.
+    """
+    if "path" in _TESSERACT_CACHE:
+        return _TESSERACT_CACHE["path"]
+
+    found = shutil.which("tesseract")
+    if not found:
+        candidates = [
+            os.path.expandvars(r"%ProgramFiles%\Tesseract-OCR\tesseract.exe"),
+            os.path.expandvars(r"%ProgramFiles(x86)%\Tesseract-OCR\tesseract.exe"),
+            os.path.expandvars(r"%LOCALAPPDATA%\Programs\Tesseract-OCR\tesseract.exe"),
+            os.path.expandvars(r"%LOCALAPPDATA%\Tesseract-OCR\tesseract.exe"),
+            "/usr/bin/tesseract", "/usr/local/bin/tesseract",
+            "/opt/homebrew/bin/tesseract",
+        ]
+        found = next((c for c in candidates if os.path.isfile(c)), None)
+
+    _TESSERACT_CACHE["path"] = found
+    if found:
+        logger.info("  OCR: using Tesseract at %s", found)
+    return found
+
+
+def _ocr_with_tesseract(filepath: str, max_pages: int = 0,
+                        lang: str = "eng", progress=None,
+                        cancel_event=None) -> str:
+    """OCR a scanned PDF by rendering pages and reading them with Tesseract.
+
+    Deliberately does NOT go through ocrmypdf: that produces a searchable PDF
+    and therefore also needs Ghostscript, which is an extra (elevated) install.
+    All this pipeline needs is the text, and PyMuPDF can already rasterise the
+    pages, so driving Tesseract directly removes a whole dependency chain.
+
+    Returns page-marked text, or "" when OCR is unavailable or produced nothing.
+    """
+    exe = _find_tesseract()
+    if not exe or not _HAVE_FITZ:
+        return ""
+
+    try:
+        doc = _fitz.open(filepath)
+    except Exception as exc:
+        logger.warning("  OCR: could not open %s: %s", os.path.basename(filepath), exc)
+        return ""
+
+    pages_out: list[str] = []
+    total = 0
+    try:
+        total = len(doc)
+        limit = min(total, max_pages) if max_pages else total
+        for idx in range(limit):
+            _check_cancelled(cancel_event)
+            try:
+                # 300 DPI is the accuracy sweet spot for Tesseract on scans.
+                pix = doc[idx].get_pixmap(dpi=300)
+                png = pix.tobytes("png")
+            except Exception as exc:
+                logger.debug("  OCR: render failed on page %d: %s", idx + 1, exc)
+                continue
+
+            try:
+                proc = subprocess.run(
+                    [exe, "stdin", "stdout", "-l", lang, "--psm", "1"],
+                    input=png, capture_output=True, timeout=120,
+                )
+                text = proc.stdout.decode("utf-8", errors="replace").strip()
+            except subprocess.TimeoutExpired:
+                logger.warning("  OCR: page %d timed out", idx + 1)
+                continue
+            except Exception as exc:
+                logger.debug("  OCR: tesseract failed on page %d: %s", idx + 1, exc)
+                continue
+
+            if text:
+                pages_out.append(f"[PAGE {idx + 1}]\n{text}")
+            if progress is not None:
+                try:
+                    progress(idx + 1, limit)
+                except Exception:
+                    pass
+    finally:
+        _close_quietly(doc)
+
+    if pages_out:
+        logger.info("  OCR: recovered text from %d of %d page(s) via Tesseract",
+                    len(pages_out), total)
+    return "\n\n".join(pages_out)
+
+
 def _run_ocr(filepath: str) -> Optional[str]:
     """Run OCR on a scanned PDF. Returns path to OCR'd temp file, or None on failure.
 
@@ -1594,7 +1692,26 @@ def _extract_manual_text_uncached(filepath: str, progress=None,
         raise ManualReadError(filename, reason, advice)
 
     if _is_likely_scanned(text, n_pages):
-        logger.warning("  ⚠ %s appears to be a scanned PDF — attempting built-in OCR…", filename)
+        logger.warning("  %s appears to be a scanned PDF - attempting OCR...", filename)
+
+        # Preferred route: render the pages and read them with Tesseract. It
+        # needs no Ghostscript, no temp PDF and no ocrmypdf, and it returns
+        # exactly what this pipeline wants — the text.
+        ocr_text = _ocr_with_tesseract(filepath, progress=progress,
+                                       cancel_event=cancel_event)
+        # Accept OCR whenever it recovered materially more than the text layer
+        # held. Re-applying the scanned heuristic here was wrong: it measures
+        # words-per-page, so a sparse but perfectly readable page (a diagram
+        # sheet, a short schedule) was rejected and thrown away.
+        if len(ocr_text.strip()) > max(200, len(text.strip()) * 2):
+            text, method = ocr_text, method + "+tesseract"
+            n_words = len(re.findall(r"\b\w{3,}\b", text))
+            logger.info("  OCR succeeded via Tesseract - %d chars / %d words",
+                        len(text), n_words)
+            logger.info("    %d pages, %d chars via %s", n_pages, len(text), method)
+            return ManualText(filename, filepath, n_pages, text, method, warnings)
+
+        # Fallback: ocrmypdf, if it and Ghostscript happen to be installed.
         ocr_path = _run_ocr(filepath)
         if ocr_path:
             try:
@@ -1615,10 +1732,15 @@ def _extract_manual_text_uncached(filepath: str, progress=None,
                     pass
         else:
             warnings.append("likely_scanned")
-            logger.warning(
-                "  OCR unavailable. Install ocrmypdf + Tesseract for automatic OCR, "
-                "or provide a .txt sidecar file."
-            )
+            if _find_tesseract():
+                logger.warning("  OCR ran but recovered no usable text — the scan "
+                               "may be too low-resolution or not text at all.")
+            else:
+                logger.warning(
+                    "  OCR unavailable: Tesseract is not installed. Install it "
+                    "(Windows: winget install UB-Mannheim.TesseractOCR; "
+                    "Linux: apt-get install tesseract-ocr) to read scanned manuals."
+                )
 
     logger.info(f"    {n_pages} pages, {len(text):,} chars via {method}")
     return ManualText(filename, filepath, n_pages, text, method, warnings)
@@ -1975,21 +2097,37 @@ def _page_blocks(full_text: str) -> list[tuple[str, str]]:
     return out
 
 
+_CHUNK_OVERLAP_PAGES = 1
+
+
 def _pack_pages_into_chunks(blocks: list[tuple[str, str]],
-                            max_chars: int) -> list[str]:
-    """Pack page blocks into chunks that each stay within the per-call budget."""
+                            max_chars: int,
+                            overlap_pages: int = _CHUNK_OVERLAP_PAGES) -> list[str]:
+    """Pack page blocks into chunks that each stay within the per-call budget.
+
+    Consecutive chunks overlap by `overlap_pages` pages. A maintenance procedure
+    that straddles a chunk boundary would otherwise be cut in half — the model
+    would see its opening steps in one pass and its closing steps in another, and
+    produce two incomplete jobs instead of one. The duplicate that the overlap can
+    produce is cheap to remove afterwards (_dedup_sections keeps the fuller of two
+    matching procedures); a bisected procedure is not recoverable.
+    """
     chunks: list[str] = []
-    current: list[str] = []
+    current: list[tuple[str, str]] = []
     size = 0
-    for _, block in blocks:
+    for entry in blocks:
+        block = entry[1]
         # A single page larger than the budget still has to go somewhere.
         if current and size + len(block) > max_chars:
-            chunks.append("\n\n".join(current))
-            current, size = [], 0
-        current.append(block)
+            chunks.append("\n\n".join(b for _, b in current))
+            # Carry the trailing page(s) into the next chunk for continuity.
+            carry = current[-overlap_pages:] if overlap_pages > 0 else []
+            current = list(carry)
+            size = sum(len(b) for _, b in current)
+        current.append(entry)
         size += len(block)
     if current:
-        chunks.append("\n\n".join(current))
+        chunks.append("\n\n".join(b for _, b in current))
     return chunks
 
 

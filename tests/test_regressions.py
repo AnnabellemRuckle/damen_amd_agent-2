@@ -1296,3 +1296,158 @@ def test_requirements_stay_deployment_safe():
     assert "docling" not in active
     assert "ocrmypdf" not in active
     assert "docling" in optional
+
+
+# ── Durable output and run history (items 26, 27) ────────────────────────────
+
+def test_generated_plans_survive_the_session(tmp_path, monkeypatch):
+    """Output lived in a temp dir with a 24h TTL, so download links died on
+    restart and there was no record of what had been produced."""
+    import time as _t
+    from fastapi.testclient import TestClient
+    from agent.config import CONFIG
+    monkeypatch.setattr(CONFIG, "output_dir", str(tmp_path / "out"))
+    import importlib, server
+    server = importlib.reload(server)
+
+    client = TestClient(server.app)
+    pdf = "input/manuals/Alfa_Laval_WHPX413_Separator_Manual.pdf"
+    if not os.path.isfile(pdf):
+        pytest.skip("sample manual not available")
+    with open(pdf, "rb") as fh:
+        sid = client.post("/api/extract",
+                          files={"files": ("m.pdf", fh, "application/pdf")},
+                          data={"vessel": "MV Durable", "dry_run": "true"}
+                          ).json()["session"]
+    for _ in range(200):
+        state = client.get(f"/api/status/{sid}").json()
+        if state["status"] in ("done", "error"):
+            break
+        _t.sleep(0.05)
+    assert state["status"] == "done"
+    jobs = [j["index"] for j in state["result"]["jobs"]]
+    client.post("/api/generate-docs", json={"session": sid, "approved_indices": jobs,
+                                            "edits": {}, "manual_jobs": []})
+    client.post("/api/generate-html", json={"session": sid})
+
+    # Simulate a restart: in-memory state is gone.
+    server.SESSIONS.clear()
+    server._PROGRESS.clear()
+    assert client.get(f"/api/file/{sid}/job_plans.zip").status_code == 200, \
+        "download link died with the session"
+
+    history = client.get("/api/history").json()
+    assert history["runs"], "completed export was not recorded"
+    run = history["runs"][0]
+    assert run["vessel"] == "MV Durable"
+    assert run["n_jobs"] >= 1
+    assert run["available"] is True
+    importlib.reload(server)
+
+
+def test_hours_saved_metric_is_gone():
+    """It was computed on every export and displayed nowhere (item 37)."""
+    import inspect, server
+    assert "hours_saved" not in inspect.getsource(server)
+
+
+# ── Upload guard (item 25) ───────────────────────────────────────────────────
+
+def test_oversized_upload_is_rejected_while_streaming(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from agent.config import CONFIG
+    import server
+    monkeypatch.setattr(CONFIG, "max_upload_mb", 1)
+    client = TestClient(server.app)
+    big = b"%PDF-1.4\n" + b"x" * (2 * 1024 * 1024)
+    resp = client.post("/api/extract",
+                       files={"files": ("huge.pdf", big, "application/pdf")},
+                       data={"dry_run": "true"})
+    assert resp.status_code == 413
+    assert "limit" in resp.json()["detail"].lower()
+
+
+# ── Chunk overlap (item 4) ───────────────────────────────────────────────────
+
+def test_extraction_chunks_overlap_by_a_page():
+    """A procedure straddling a chunk boundary would otherwise be cut in half
+    and extracted as two incomplete jobs."""
+    blocks = [(str(i), f"[PAGE {i}]\n" + "x" * 400) for i in range(1, 11)]
+    chunks = s2._pack_pages_into_chunks(blocks, max_chars=1000)
+    assert len(chunks) > 1
+    seen = [set(re.findall(r"\[PAGE (\d+)\]", c)) for c in chunks]
+    assert all(seen[i] & seen[i + 1] for i in range(len(seen) - 1)), \
+        "consecutive chunks share no page"
+
+
+def test_no_overlap_when_disabled():
+    blocks = [(str(i), f"[PAGE {i}]\n" + "x" * 400) for i in range(1, 11)]
+    chunks = s2._pack_pages_into_chunks(blocks, max_chars=1000, overlap_pages=0)
+    seen = [set(re.findall(r"\[PAGE (\d+)\]", c)) for c in chunks]
+    assert all(not (seen[i] & seen[i + 1]) for i in range(len(seen) - 1))
+
+
+# ── Spare-part columns (item 7) ──────────────────────────────────────────────
+
+def test_blank_part_number_columns_are_omitted():
+    from agent.jobplans import _spare_part_columns
+    heads = [h for h, _ in _spare_part_columns([{"description": "Seal kit",
+                                                 "quantity": "2"}])]
+    assert heads == ["Description", "Quantity"], \
+        "always-empty IFS/supplier columns are still rendered"
+
+
+def test_part_number_columns_appear_when_populated():
+    from agent.jobplans import _spare_part_columns
+    heads = [h for h, _ in _spare_part_columns(
+        [{"description": "Seal kit", "quantity": "2", "ifs_number": "IFS-1"}])]
+    assert "IFS number" in heads
+
+
+# ── OCR (item 1) ─────────────────────────────────────────────────────────────
+
+def test_tesseract_is_discovered_off_path():
+    """The Windows installer does not add Tesseract to PATH; a working OCR
+    engine would otherwise sit unused and every scan come back empty."""
+    found = s2._find_tesseract()
+    if not found:
+        pytest.skip("Tesseract not installed in this environment")
+    assert os.path.isfile(found)
+
+
+def test_scanned_pdf_is_read_via_ocr(tmp_path):
+    if not s2._find_tesseract():
+        pytest.skip("Tesseract not installed in this environment")
+    Image = pytest.importorskip("PIL.Image")
+    from PIL import ImageDraw, ImageFont
+    from fpdf import FPDF
+
+    img = Image.new("RGB", (1700, 2200), "white")
+    draw = ImageDraw.Draw(img)
+    try:
+        font = ImageFont.truetype("arial.ttf", 40)
+    except Exception:
+        font = ImageFont.load_default()
+    y = 150
+    for line in ["5.2 MAINTENANCE SCHEDULE", "",
+                 "Inspect the separator seal every 250 running hours.",
+                 "Replace the oil filter element annually.",
+                 "Drain the condensate daily before starting.",
+                 "Check the bowl assembly for wear every 1000 hours."]:
+        draw.text((130, y), line, fill="black", font=font)
+        y += 95
+    png = tmp_path / "scan.png"
+    img.save(str(png))
+    pdf_path = tmp_path / "scanned.pdf"
+    doc = FPDF()
+    doc.add_page()
+    doc.image(str(png), x=0, y=0, w=210)
+    doc.output(str(pdf_path))
+
+    s2._MANUAL_CACHE.clear()
+    manual = s2.extract_manual_text(str(pdf_path))
+    assert "tesseract" in manual.extraction_method
+    low = manual.full_text.lower()
+    assert "separator" in low and "250" in low
+    assert "likely_scanned" not in manual.warnings, \
+        "a successfully OCR'd manual must not stay flagged as unreadable"

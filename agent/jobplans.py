@@ -108,6 +108,24 @@ def _new_doc() -> Document:
     return Document()
 
 
+def _spare_part_columns(spare_parts: list) -> list[tuple[str, str]]:
+    """Return the (heading, key) columns worth rendering for a parts table.
+
+    Description and quantity always appear. IFS and supplier numbers appear only
+    when at least one part actually has them — previously both were rendered
+    empty in every job plan, which reads as missing data rather than data the
+    supplier manual never provided.
+    """
+    cols: list[tuple[str, str]] = []
+    for heading, key in (("IFS number", "ifs_number"),
+                         ("Supplier number", "supplier_number")):
+        if any(str(p.get(key, "") or "").strip() for p in spare_parts):
+            cols.append((heading, key))
+    cols.append(("Description", "description"))
+    cols.append(("Quantity", "quantity"))
+    return cols
+
+
 def _safe_filename(text: str, maxlen: int = 50) -> str:
     s = re.sub(r"[^A-Za-z0-9 _-]", "", text or "").strip()
     s = re.sub(r"\s+", "-", s)
@@ -383,18 +401,21 @@ def generate_job_plan_doc(sec, output_path: str, vessel_name: str,
     spare_parts = getattr(sec, "spare_parts", []) or []
     if spare_parts:
         _blue_heading(doc, "Spare parts / Special tools")
-        spt = doc.add_table(rows=1, cols=4)
+        # IFS and supplier numbers are only shown when something actually
+        # supplies them. Rendering two permanently blank columns in every job
+        # plan looked like missing data rather than data we never had.
+        cols = _spare_part_columns(spare_parts)
+        spt = doc.add_table(rows=1, cols=len(cols))
         spt.style = "Table Grid"
         hdr = spt.rows[0]
-        for i, h in enumerate(["IFS number", "Supplier number", "Description", "Quantity"]):
-            _put(hdr.cells[i], h, bold=True, bg=HEADER_BG, color=RGBColor(0xFF, 0xFF, 0xFF))
+        for i, (heading, _key) in enumerate(cols):
+            _put(hdr.cells[i], heading, bold=True, bg=HEADER_BG,
+                 color=RGBColor(0xFF, 0xFF, 0xFF))
         for idx, part in enumerate(spare_parts):
             dr = spt.add_row()
             bg = "F2F2F2" if idx % 2 == 0 else None
-            _put(dr.cells[0], "", bg=bg)
-            _put(dr.cells[1], "", bg=bg)
-            _put(dr.cells[2], str(part.get("description", "")), bg=bg)
-            _put(dr.cells[3], str(part.get("quantity", "")), bg=bg)
+            for i, (_heading, key) in enumerate(cols):
+                _put(dr.cells[i], str(part.get(key, "") or ""), bg=bg)
 
     # Document provenance footer. The vessel name and preparer are collected in
     # the UI/CLI and shown in the index, but until now never reached the .docx
@@ -551,19 +572,22 @@ def _longdesc_html(sec, steps, doc_number, title) -> str:
 
     spare_parts = getattr(sec, "spare_parts", []) or []
     if spare_parts:
+        # Only render part-number columns that actually carry values (see
+        # _spare_part_columns) so the table does not advertise missing data.
+        cols = _spare_part_columns(spare_parts)
+        header_cells = "".join(
+            f'<th style="border:1px solid #ccc;padding:4px 8px;">{e(head)}</th>'
+            for head, _key in cols)
         rows = "\n".join(
-            f'    <tr><td></td><td></td><td>{e(str(pt.get("description","")))}</td>'
-            f'<td>{e(str(pt.get("quantity","")))}</td></tr>'
+            "    <tr>" + "".join(
+                f'<td style="border:1px solid #ccc;padding:4px 8px;">'
+                f'{e(str(pt.get(key, "") or ""))}</td>' for _head, key in cols
+            ) + "</tr>"
             for pt in spare_parts)
         parts += [
             h3("Spare parts / Special tools"),
             '  <table style="font-size:13px;border-collapse:collapse;width:100%;">',
-            '    <tr style="background:#D9D9D9;font-weight:bold;">',
-            '      <th style="border:1px solid #ccc;padding:4px 8px;">IFS number</th>',
-            '      <th style="border:1px solid #ccc;padding:4px 8px;">Supplier number</th>',
-            '      <th style="border:1px solid #ccc;padding:4px 8px;">Description</th>',
-            '      <th style="border:1px solid #ccc;padding:4px 8px;">Quantity</th>',
-            '    </tr>',
+            f'    <tr style="background:#D9D9D9;font-weight:bold;">{header_cells}</tr>',
             rows,
             '  </table>',
         ]

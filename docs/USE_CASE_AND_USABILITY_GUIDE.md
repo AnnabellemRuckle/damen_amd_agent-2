@@ -15,9 +15,10 @@ The standard user flow is the Damen-logo web app served by `server.py` at `http:
 
 ### Step 1 - Extract
 User actions:
-- Upload one or more manuals (`.pdf` or `.txt`).
+- Upload one or more manuals (`.pdf`, `.docx` or `.txt`).
 - Set vessel and preparer fields.
-- Choose Demo or Live AI mode.
+- Live AI is the default; Demo is a small opt-in toggle that returns fixed
+  sample data and does not read the uploaded manual.
 - Optionally set max cost guardrail (USD) in Live mode.
 - Start extraction.
 
@@ -185,3 +186,20 @@ These degrade gracefully when absent; install them for best results:
 3. Open:
    - `http://127.0.0.1:7860`
 4. Upload manual(s) and run through Steps 1-4.
+
+## Scanned Manuals
+Scanned PDFs with no text layer are read with OCR: pages are rendered and passed
+to Tesseract directly, so neither ocrmypdf nor Ghostscript is required. The
+engine is found automatically even when it is not on PATH. `GET /api/health`
+reports `ocr_available`.
+
+## Past Runs
+Generated job plans are written to a durable output folder rather than a temp
+directory, so download links survive session expiry and server restarts. The
+**🕘 History** button lists past exports with vessel, date, job count and links.
+
+## Correcting Extractions
+Every extracted field is editable in Step 2: title, procedure heading, interval,
+labor, criteria, work type, steps, safety warning, cautions, notes, tools,
+duration and spare parts. **↺ Revert to AI original** discards edits for a job.
+Unticking a job asks why, and that reason is fed back into future extractions.
