@@ -343,6 +343,30 @@ def test_logs_go_to_stdout_for_managed_hosts():
                for h in handlers), "no console handler on the root logger"
 
 
+def test_startup_banner_is_ascii_safe():
+    """The banner is logged from the lifespan hook. A Windows console defaults
+    to cp1252, and a UnicodeEncodeError there stops uvicorn serving at all —
+    the app never starts, with no obvious cause."""
+    import inspect
+    import server
+    src = inspect.getsource(server._log_runtime)
+    for line in src.splitlines():
+        if "logger." in line:
+            try:
+                line.encode("cp1252")
+            except UnicodeEncodeError:
+                pytest.fail(f"non-cp1252 character in a startup log line: {line.strip()}")
+
+
+def test_console_logging_tolerates_non_ascii(capsys):
+    """Supplier names and progress arrows are not ASCII; logging them must
+    degrade rather than raise."""
+    import logging as _logging
+    import server  # noqa: F401
+    _logging.getLogger("server").info("Réunion separator — 250 h ✓ →")
+    # The assertion is simply that the call above did not raise.
+
+
 def test_noisy_http_loggers_are_quiet():
     """Per-request client logging would flood a shared platform log stream."""
     import logging as _logging
@@ -654,6 +678,215 @@ def test_single_chunk_documents_take_the_simple_path(monkeypatch):
                         lambda c, d, t: seen.append(t) or ["5"])
     s2._call_triage_all_pages(None, "dep", "[PAGE 1]\nMaintenance\n")
     assert len(seen) == 1
+
+
+# ── Any manual must either extract, or fail with an actionable reason ────────
+
+def _make_pdf(tmp_path, name, build):
+    pytest.importorskip("fpdf")
+    path = tmp_path / name
+    build(str(path))
+    return str(path)
+
+
+def _plain_pdf(path, lines=30):
+    from fpdf import FPDF
+    doc = FPDF()
+    doc.add_page()
+    doc.set_font("Helvetica", size=10)
+    for i in range(lines):
+        doc.cell(0, 5, f"Inspect the separator seal every 250 running hours ({i}).",
+                 new_x="LMARGIN", new_y="NEXT")
+    doc.output(path)
+
+
+@pytest.mark.parametrize("label,build", [
+    ("two_column", lambda p: _two_col(p)),
+    ("table_heavy", lambda p: _table_pdf(p)),
+    ("landscape", lambda p: _landscape(p)),
+])
+def test_common_manual_layouts_extract(tmp_path, label, build):
+    """Real manuals come in more shapes than the 1-page samples in input/."""
+    path = _make_pdf(tmp_path, f"{label}.pdf", build)
+    s2._MANUAL_CACHE.clear()
+    manual = s2.extract_manual_text(path)
+    assert len(manual.full_text.strip()) > 200, f"{label} produced no usable text"
+
+
+def _two_col(path):
+    from fpdf import FPDF
+    doc = FPDF()
+    doc.add_page()
+    doc.set_font("Helvetica", size=9)
+    for i in range(30):
+        doc.set_xy(15, 20 + i * 5)
+        doc.cell(80, 5, f"Left {i}: drain the separator daily.")
+        doc.set_xy(110, 20 + i * 5)
+        doc.cell(80, 5, f"Right {i}: replace the filter annually.")
+    doc.output(path)
+
+
+def _table_pdf(path):
+    from fpdf import FPDF
+    doc = FPDF()
+    doc.add_page()
+    doc.set_font("Helvetica", size=9)
+    for _ in range(10):
+        for iv, task in [("250 h", "Inspect shaft seals"),
+                         ("500 h", "Replace oil filter element")]:
+            doc.cell(40, 6, iv, border=1)
+            doc.cell(90, 6, task, border=1, new_x="LMARGIN", new_y="NEXT")
+    doc.output(path)
+
+
+def _landscape(path):
+    from fpdf import FPDF
+    doc = FPDF(orientation="L")
+    doc.add_page()
+    doc.set_font("Helvetica", size=9)
+    for i in range(25):
+        doc.cell(0, 5, f"Wide row {i}: inspect the seal every 250 running hours.",
+                 new_x="LMARGIN", new_y="NEXT")
+    doc.output(path)
+
+
+def test_damaged_pdf_is_recovered_rather_than_rejected(tmp_path):
+    """pdfplumber gives up on a truncated file; PyMuPDF usually does not.
+    A slightly malformed supplier PDF should still yield job plans."""
+    path = _make_pdf(tmp_path, "damaged.pdf", _plain_pdf)
+    with open(path, "r+b") as fh:
+        fh.seek(0, 2)
+        fh.truncate(fh.tell() // 2)      # chop off the xref table
+    s2._MANUAL_CACHE.clear()
+    manual = s2.extract_manual_text(path)
+    assert len(manual.full_text.strip()) > 100, "damaged PDF was not recovered"
+    assert manual.extraction_method == "pymupdf_recovery"
+
+
+def test_encrypted_pdf_says_it_is_password_protected(tmp_path):
+    """Supplier manuals are often locked. Reporting that as 'probably a
+    specification sheet' sends the engineer looking in the wrong place."""
+    from fpdf import FPDF
+
+    def _enc(path):
+        doc = FPDF()
+        doc.add_page()
+        doc.set_font("Helvetica", size=10)
+        doc.cell(0, 6, "Inspect the separator every 250 running hours.")
+        doc.set_encryption(owner_password="owner", user_password="secret")
+        doc.output(path)
+
+    path = _make_pdf(tmp_path, "locked.pdf", _enc)
+    s2._MANUAL_CACHE.clear()
+    with pytest.raises(s2.ManualReadError) as exc:
+        s2.extract_manual_text(path)
+    assert exc.value.reason == "encrypted"
+    assert "password" in exc.value.advice.lower()
+
+
+def test_non_pdf_named_pdf_is_identified(tmp_path):
+    path = tmp_path / "renamed.pdf"
+    path.write_text("This is a Word export, not a PDF.\n" * 20, encoding="utf-8")
+    s2._MANUAL_CACHE.clear()
+    with pytest.raises(s2.ManualReadError) as exc:
+        s2.extract_manual_text(str(path))
+    assert exc.value.reason == "not_a_pdf"
+
+
+def test_empty_file_is_identified(tmp_path):
+    path = tmp_path / "empty.pdf"
+    path.write_bytes(b"")
+    s2._MANUAL_CACHE.clear()
+    with pytest.raises(s2.ManualReadError) as exc:
+        s2.extract_manual_text(str(path))
+    assert exc.value.reason == "empty_file"
+
+
+def test_word_manuals_are_supported(tmp_path):
+    """Suppliers ship .docx manuals; they used to be silently discarded at
+    upload, leaving the user told to 'upload at least one manual'."""
+    from docx import Document
+    doc = Document()
+    doc.add_heading("5.2 Maintenance Schedule", level=1)
+    for i in range(60):
+        doc.add_paragraph(f"Inspect the separator seal every 250 running hours ({i}).")
+    table = doc.add_table(rows=1, cols=3)
+    head = table.rows[0].cells
+    head[0].text, head[1].text, head[2].text = "Interval", "Task", "Labor"
+    for interval, task, labor in [("250 h", "Inspect shaft seals", "Chief"),
+                                  ("500 h", "Replace oil filter", "Chief")]:
+        row = table.add_row().cells
+        row[0].text, row[1].text, row[2].text = interval, task, labor
+    path = tmp_path / "supplier.docx"
+    doc.save(str(path))
+
+    s2._MANUAL_CACHE.clear()
+    manual = s2.extract_manual_text(str(path))
+    assert manual.extraction_method == "docx"
+    assert len(manual.full_text) > 500
+    # Page markers drive text selection, chunking and source references.
+    assert "[PAGE 1]" in manual.full_text
+    assert manual.total_pages >= 1
+    # Maintenance schedules live in tables; they must survive.
+    assert "[TABLE DATA]" in manual.full_text
+    assert "Inspect shaft seals" in manual.full_text
+
+
+def test_legacy_doc_gives_actionable_advice(tmp_path):
+    path = tmp_path / "old.doc"
+    path.write_bytes(b"\xd0\xcf\x11\xe0legacy binary word file")
+    s2._MANUAL_CACHE.clear()
+    with pytest.raises(s2.ManualReadError) as exc:
+        s2.extract_manual_text(str(path))
+    assert exc.value.reason == "legacy_doc"
+    assert ".docx" in exc.value.advice
+
+
+def test_docx_is_accepted_by_the_upload_endpoint(tmp_path):
+    import server
+    assert ".docx" in server.MANUAL_EXTS
+    assert ".doc" not in server.MANUAL_EXTS, "legacy .doc must be rejected with advice"
+
+
+def test_unsupported_upload_names_the_offending_file():
+    """Silently dropping an upload left the user staring at 'please upload a
+    manual' with a manual clearly attached."""
+    from fastapi.testclient import TestClient
+    import server
+    client = TestClient(server.app)
+    resp = client.post(
+        "/api/extract",
+        files={"files": ("datasheet.pptx", b"not a manual", "application/octet-stream")},
+        data={"dry_run": "true"},
+    )
+    assert resp.status_code == 400
+    detail = resp.json()["detail"]
+    assert "datasheet.pptx" in detail, "the rejected file must be named"
+    assert "DOCX" in detail
+
+
+def test_read_errors_reach_the_caller(tmp_path):
+    """The reason must escape the worker thread, or the UI falls back to
+    'no maintenance content found' — which is not what happened."""
+    from fpdf import FPDF
+
+    def _enc(path):
+        doc = FPDF()
+        doc.add_page()
+        doc.set_font("Helvetica", size=10)
+        doc.cell(0, 6, "Inspect the separator.")
+        doc.set_encryption(owner_password="o", user_password="s")
+        doc.output(path)
+
+    path = _make_pdf(tmp_path, "locked2.pdf", _enc)
+    errors = []
+    sections = s2.extract_pm_sections_auto(
+        [path], api_key="k", azure_endpoint="https://invalid.example/openai/v1",
+        read_errors=errors)
+    assert sections == []
+    assert len(errors) == 1
+    assert errors[0]["reason"] == "encrypted"
+    assert "password" in errors[0]["advice"].lower()
 
 
 # ── Figures in the generated job plan ────────────────────────────────────────

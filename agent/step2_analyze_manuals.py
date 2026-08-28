@@ -58,6 +58,97 @@ class ExtractionCancelled(RuntimeError):
     """Raised when the caller asked to stop an in-flight extraction."""
 
 
+class ManualReadError(ValueError):
+    """A manual could not be read, with a reason a user can act on.
+
+    Every unreadable file used to raise the same generic error, which the UI then
+    reported as "no preventive-maintenance content found — this is probably a
+    specification sheet". For a password-protected or damaged manual that is
+    simply wrong, and it sends the user looking in the wrong place.
+    """
+
+    def __init__(self, filename: str, reason: str, advice: str):
+        self.filename = filename
+        self.reason = reason          # short machine-ish code
+        self.advice = advice          # what the user should do
+        super().__init__(f"{filename}: {advice}")
+
+
+def _diagnose_unreadable_pdf(filepath: str) -> tuple[str, str]:
+    """Work out WHY a PDF could not be read. Returns (reason, advice)."""
+    filename = os.path.basename(filepath)
+    try:
+        size = os.path.getsize(filepath)
+    except OSError:
+        return ("missing", f"{filename} could not be opened.")
+
+    if size == 0:
+        return ("empty_file", f"{filename} is an empty file (0 bytes). "
+                              "The upload may have failed — try again.")
+
+    try:
+        with open(filepath, "rb") as fh:
+            header = fh.read(5)
+    except OSError:
+        header = b""
+
+    if not header.startswith(b"%PDF"):
+        return ("not_a_pdf",
+                f"{filename} is not a PDF file despite its name. If it is a Word "
+                "document or an image, export it to PDF first.")
+
+    # Password protection is common on supplier manuals and is the single most
+    # likely cause of an otherwise valid PDF refusing to open.
+    if _HAVE_FITZ:
+        try:
+            doc = _fitz.open(filepath)
+            needs_pass = bool(getattr(doc, "needs_pass", False))
+            n_pages = len(doc)
+            doc.close()
+            if needs_pass:
+                return ("encrypted",
+                        f"{filename} is password-protected. Remove the password "
+                        "(open it in a PDF reader and re-save without encryption) "
+                        "and upload it again.")
+            if n_pages == 0:
+                return ("no_pages", f"{filename} contains no pages.")
+        except Exception:
+            # fitz refusing to open a %PDF file points at structural damage.
+            return ("corrupt",
+                    f"{filename} appears to be damaged or incompletely "
+                    "downloaded. Try re-downloading it from the supplier.")
+
+        # The file opens and has pages, yet no extractor found text. Ask PyMuPDF
+        # directly: if it sees images but no characters, this is a scan; if it
+        # sees neither, the page content stream is damaged.
+        try:
+            doc = _fitz.open(filepath)
+            has_text = has_images = False
+            for page in list(doc)[:20]:
+                if (page.get_text() or "").strip():
+                    has_text = True
+                    break
+                if page.get_images(full=True):
+                    has_images = True
+            doc.close()
+            if has_images and not has_text:
+                return ("scanned_no_text",
+                        f"{filename} is a scanned PDF with no text layer. Run OCR "
+                        "on it (or install ocrmypdf + Tesseract on the server) and "
+                        "upload it again.")
+            if not has_text:
+                return ("corrupt",
+                        f"{filename} opens but contains no readable text — the file "
+                        "is likely damaged or incompletely downloaded. Try "
+                        "re-downloading it from the supplier.")
+        except Exception:
+            pass
+
+    return ("unreadable",
+            f"{filename} could not be read. It may be damaged, encrypted, or a "
+            "scan with no text layer — if it is a scan, run OCR on it first.")
+
+
 def _check_cancelled(cancel_event) -> None:
     """Raise ExtractionCancelled if the caller's stop signal has been set.
 
@@ -776,6 +867,79 @@ def _resolve_cross_references(text: str, appendix_index: dict[str, str]) -> str:
     return text + "".join(injections) if injections else text
 
 
+_DOCX_PARAS_PER_PAGE = 45   # approximate; Word has no fixed page boundary in the XML
+
+
+def _extract_text_docx(filepath: str) -> tuple[str, int]:
+    """Extract text and tables from a Word manual. Returns (text, page_count).
+
+    Suppliers ship .docx manuals regularly, and python-docx is already a
+    dependency, so refusing them was an artificial limitation.
+
+    Word stores no reliable page boundaries, so synthetic [PAGE n] markers are
+    emitted every _DOCX_PARAS_PER_PAGE paragraphs. Everything downstream — text
+    selection, chunking, source-page references — is built around those markers,
+    and an approximate reference is far more useful than none.
+    """
+    from docx import Document as _Docx
+
+    doc = _Docx(filepath)
+    blocks: list[str] = []
+    for para in doc.paragraphs:
+        text = para.text.strip()
+        if text:
+            blocks.append(text)
+
+    # Tables carry the maintenance schedules, so format them the same way the
+    # PDF path does — header-labelled rows the model can read unambiguously.
+    for table in doc.tables:
+        rows: list[list[str]] = []
+        for row in table.rows:
+            rows.append([cell.text.replace("\n", " ").strip() for cell in row.cells])
+        formatted = _format_table_with_headers(rows)
+        if formatted:
+            blocks.append("[TABLE DATA]\n" + "\n".join(formatted))
+
+    if not blocks:
+        return "", 0
+
+    pages: list[str] = []
+    for i in range(0, len(blocks), _DOCX_PARAS_PER_PAGE):
+        chunk = blocks[i: i + _DOCX_PARAS_PER_PAGE]
+        pages.append(f"[PAGE {len(pages) + 1}]\n" + "\n".join(chunk))
+    return "\n\n".join(pages), len(pages)
+
+
+def _extract_text_pymupdf(filepath: str) -> tuple[str, int]:
+    """Extract text with PyMuPDF. Returns (text, page_count) or ("", 0).
+
+    PyMuPDF has a far more forgiving parser than pdfplumber: it recovers from
+    damaged cross-reference tables, unusual generators and partially downloaded
+    files that make pdfplumber give up entirely. Used as a second chance before
+    declaring a manual unreadable, so a slightly malformed supplier PDF still
+    produces job plans instead of an error.
+    """
+    if not _HAVE_FITZ:
+        return "", 0
+    try:
+        doc = _fitz.open(filepath)
+    except Exception as exc:
+        logger.debug("  PyMuPDF could not open %s: %s", os.path.basename(filepath), exc)
+        return "", 0
+    try:
+        if getattr(doc, "needs_pass", False):
+            return "", 0
+        pages: list[str] = []
+        for i, page in enumerate(doc):
+            try:
+                pages.append(f"[PAGE {i+1}]\n{page.get_text() or ''}")
+            except Exception:
+                pages.append(f"[PAGE {i+1}]\n")
+        return "\n\n".join(pages), len(doc)
+    finally:
+        _close_quietly(doc)
+
+
 def _extract_text_fallback(filepath: str) -> tuple[str, int]:
     """Fallback: read .txt counterpart if PDF extraction yields nothing."""
     txt_path = filepath.replace(".pdf", ".txt")
@@ -1355,12 +1519,38 @@ def _extract_manual_text_uncached(filepath: str, progress=None,
     warnings: list[str] = []
 
     if ext == ".txt":
-        with open(filepath, "r", encoding="utf-8") as f:
+        # Encoding varies with whatever produced the file; never fail on a byte.
+        with open(filepath, "r", encoding="utf-8", errors="replace") as f:
             text = f.read()
         return ManualText(filename, filepath, 1, text, "txt_file", warnings)
 
     if not os.path.exists(filepath):
         raise FileNotFoundError(f"Manual not found: {filepath}")
+
+    if ext == ".docx":
+        try:
+            text, n_pages = _extract_text_docx(filepath)
+        except Exception as exc:
+            raise ManualReadError(
+                filename, "bad_docx",
+                f"{filename} could not be read as a Word document ({exc}). "
+                "If it is an older .doc file, save it as .docx or PDF first."
+            ) from exc
+        if not text.strip():
+            raise ManualReadError(
+                filename, "empty_docx",
+                f"{filename} contains no readable text. If its content is images "
+                "or embedded objects, export it to PDF and run OCR."
+            )
+        logger.info("    %d approx. page(s), %d chars via python-docx", n_pages, len(text))
+        return ManualText(filename, filepath, n_pages, text, "docx", warnings)
+
+    if ext == ".doc":
+        raise ManualReadError(
+            filename, "legacy_doc",
+            f"{filename} is a legacy Word document. Open it in Word and save it "
+            "as .docx or PDF, then upload it again."
+        )
 
     size_mb = os.path.getsize(filepath) / (1024 * 1024)
     if size_mb > 25:
@@ -1387,9 +1577,21 @@ def _extract_manual_text_uncached(filepath: str, progress=None,
         text, n_pages = _extract_text_fallback(filepath)
         method = "fallback_txt"
 
+    # Second chance before declaring the manual unreadable: PyMuPDF recovers
+    # from damaged cross-reference tables and unusual producers that pdfplumber
+    # rejects outright. A slightly malformed supplier PDF should still produce
+    # job plans rather than an error.
+    if len(text.strip()) < 200:
+        mu_text, mu_pages = _extract_text_pymupdf(filepath)
+        if len(mu_text.strip()) > len(text.strip()):
+            logger.info("  Recovered %d chars with PyMuPDF after pdfplumber returned %d",
+                        len(mu_text.strip()), len(text.strip()))
+            text, n_pages, method = mu_text, mu_pages, "pymupdf_recovery"
+
     if not text.strip():
-        raise ValueError(f"Could not extract text from {filename}. "
-                         "Check if it is a scanned/image PDF or provide a .txt sidecar.")
+        reason, advice = _diagnose_unreadable_pdf(filepath)
+        logger.error("  %s unreadable (%s): %s", filename, reason, advice)
+        raise ManualReadError(filename, reason, advice)
 
     if _is_likely_scanned(text, n_pages):
         logger.warning("  ⚠ %s appears to be a scanned PDF — attempting built-in OCR…", filename)
@@ -4049,6 +4251,7 @@ def extract_pm_sections_auto(
     translator_key: Optional[str] = None,
     translator_endpoint: Optional[str] = None,
     cancel_event=None,                 # Optional[threading.Event]
+    read_errors: Optional[list] = None,  # appended to with per-file failure advice
 ) -> list[PMSection]:
     """
     Manual-only extraction: read each manual and let Azure OpenAI identify the equipment
@@ -4099,9 +4302,22 @@ def extract_pm_sections_auto(
                 parse_secs = hb.elapsed
         except ExtractionCancelled:
             raise
+        except ManualReadError as e:
+            # A specific, actionable reason (encrypted, damaged, not a PDF...).
+            # Record it so the UI can say what actually happened instead of
+            # falling through to "no maintenance content found".
+            logger.error("  SKIP — %s", e.advice)
+            _push(f"Could not read {filename}: {e.advice}")
+            if read_errors is not None:
+                read_errors.append({"filename": filename, "reason": e.reason,
+                                    "advice": e.advice})
+            return []
         except Exception as e:
             logger.error(f"  SKIP — could not read manual: {e}")
             _push(f"Could not read {filename}: {e}")
+            if read_errors is not None:
+                read_errors.append({"filename": filename, "reason": "unreadable",
+                                    "advice": f"{filename} could not be read: {e}"})
             return []
 
         if parse_secs > 30:

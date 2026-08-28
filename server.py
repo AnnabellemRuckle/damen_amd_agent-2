@@ -88,6 +88,15 @@ _FEEDBACK_PATH = os.path.join(_log_dir, "feedback.jsonl") if _log_dir else ""
 _log_fmt = logging.Formatter("%(levelname)s %(message)s")
 logging.root.setLevel(logging.INFO)
 
+# The pipeline logs plenty of non-ASCII (arrows, check marks, accented supplier
+# names). A Windows console defaults to cp1252 and raises UnicodeEncodeError on
+# them — from inside the startup hook, which stops uvicorn serving at all.
+# Degrade unencodable characters instead of failing.
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+except Exception:       # not all streams support reconfigure
+    pass
+
 # Console handler FIRST and unconditionally. Managed hosts (Azure App Service
 # Log Stream, container platforms) capture stdout — logging only to a file
 # inside the site root made the app look completely silent to them, which is
@@ -119,7 +128,7 @@ if not _log_dir:
 
 HERE        = os.path.dirname(os.path.abspath(__file__))
 WEB_DIR     = os.path.join(HERE, "web")
-MANUAL_EXTS = (".pdf", ".txt")
+MANUAL_EXTS = (".pdf", ".txt", ".docx")   # .doc is rejected with advice
 EXCEL_EXTS  = (".xlsx", ".xlsm", ".xls", ".csv")
 
 @asynccontextmanager
@@ -399,6 +408,7 @@ async def extract(
     out_dir = os.path.join(workdir, "output");  os.makedirs(out_dir, exist_ok=True)
 
     manuals: list[str] = []
+    rejected: list[str] = []
     excel_path: str | None = None
     for up in files:
         name = os.path.basename(up.filename or "file")
@@ -414,11 +424,20 @@ async def extract(
                 shutil.copyfileobj(up.file, fh)
             excel_path = path
         else:
-            # consume unrecognised file bodies so FastAPI doesn't error
+            # Consume the body so FastAPI doesn't error, but remember the name:
+            # silently discarding an upload leaves the user staring at
+            # "please upload a manual" with a manual clearly attached.
             await up.read()
+            rejected.append(name)
 
     if not manuals:
-        raise HTTPException(400, "Please upload at least one manual (PDF or TXT).")
+        detail = "Please upload at least one manual (PDF, DOCX or TXT)."
+        if rejected:
+            detail += (" These file(s) are not a supported manual format: "
+                       + ", ".join(rejected) + ".")
+            if any(r.lower().endswith(".doc") for r in rejected):
+                detail += (" Legacy .doc files must be saved as .docx or PDF first.")
+        raise HTTPException(400, detail)
 
     key      = (api_key or "").strip()          or os.environ.get("AZURE_OPENAI_API_KEY", "")
     endpoint = (azure_endpoint or "").strip()   or os.environ.get("AZURE_OPENAI_ENDPOINT", "")
@@ -471,6 +490,9 @@ async def extract(
         try:
             manual_warnings: list[str] = []
             not_covered: list[dict] = []
+            # Files that could not be read at all, with an actionable reason
+            # (password-protected, damaged, not really a PDF, …).
+            read_errors: list[dict] = []
 
             if _dry:
                 _PROGRESS[_sid]["msg"] = "Generating sample data…"
@@ -488,6 +510,7 @@ async def extract(
                     azure_endpoint=_ep, azure_deployment=_dep,
                     progress_callback=_cb,
                     cancel_event=cancel_event,
+                    read_errors=read_errors,
                 )
                 # extract_manual_text memoises per file, so this reads the parse
                 # results already produced during extraction rather than
@@ -503,8 +526,20 @@ async def extract(
                     except Exception:
                         pass
 
+            # A file that could not be opened is not "a manual with no PM
+            # content" — say what actually went wrong and how to fix it.
+            for err in read_errors:
+                manual_warnings.append(err["advice"])
+
             if not sections:
-                scan_hint = any("likely_scanned" in w for w in manual_warnings)
+                if read_errors and len(read_errors) >= _n:
+                    # Nothing was readable: report the concrete reasons only.
+                    reason = " ".join(e["advice"] for e in read_errors)
+                    _set_progress(_sid, status="error",
+                                  msg=f"Could not read the uploaded file(s). {reason}",
+                                  read_errors=read_errors)
+                    return
+                scan_hint = any("scanned" in w for w in manual_warnings)
                 if scan_hint:
                     reason = "The PDF appears to be a scanned document with no text layer — OCR is required."
                 else:
@@ -518,8 +553,12 @@ async def extract(
                         "If you uploaded multiple files, check the progress log — it shows which specific "
                         "file had no PM content."
                     )
+                if read_errors:
+                    reason += (" Some files could not be read at all: "
+                               + " ".join(e["advice"] for e in read_errors))
                 _set_progress(_sid, status="error",
-                              msg=f"No preventive-maintenance content found. {reason}")
+                              msg=f"No preventive-maintenance content found. {reason}",
+                              read_errors=read_errors)
                 return
 
             # Compare against Excel component list to find not-covered tags
@@ -940,7 +979,7 @@ def health():
 
 def _log_runtime():
     rep = _runtime_report()
-    logger.info("── Damen AMD agent runtime ──")
+    logger.info("-- Damen AMD agent runtime --")
     for key, val in rep.items():
         logger.info("   %-24s %s", key, val)
     if not rep["azure_configured"]:
@@ -950,7 +989,7 @@ def _log_runtime():
             "   Docling is ACTIVE. It loads a PyTorch model (~20s+ on a fast machine, "
             "far longer on a constrained host) and downloads ~500MB of weights on "
             "first use. Set AMD_ENABLE_DOCLING=false if extraction is slow.")
-    logger.info("─────────────────────────────")
+    logger.info("-" * 29)
 
 
 if os.path.isdir(WEB_DIR):
