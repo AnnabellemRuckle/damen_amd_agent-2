@@ -27,7 +27,8 @@ dependencies = [
 # back to pdfplumber tables, which linearise complex maintenance schedules badly.
 tables = ["docling"]
 ocr = ["ocrmypdf"]
-dev = ["pytest>=7.0"]
+# httpx: used by FastAPI's TestClient in tests/ and by scripts/test_live_extract.py
+dev = ["pytest>=7.0", "httpx"]
 
 [project.scripts]
 damen-amd = "run_agent:run"

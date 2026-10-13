@@ -2,6 +2,21 @@
 agent/step1_parse_excel.py
 Parses the vessel components Excel file and returns a structured list of components.
 Handles multiple sheet layouts, validates required columns, and normalises data.
+
+Where it fits:
+    This is STEP 1 of the pipeline and it is OPTIONAL. When a component register
+    is supplied, the AI in step 2 is told to extract jobs only for the listed
+    components (and to reuse their tag numbers), which reduces hallucination.
+    Without it, step 2 runs in "auto-discovery" mode and invents its own tags.
+
+Called by:
+    run_agent.py                      — when --excel points at an existing file
+    server.py                         — when the user uploads an .xlsx in the web UI
+    agent/step2_analyze_manuals.py    — its __main__ smoke-test
+
+Input:  .xlsx / .xlsm / .xls / .csv  (see input/vessel_components.xlsx for a sample,
+        or generate one with scripts/create_sample_excel.py)
+Output: list[VesselComponent]
 """
 
 import os
@@ -16,6 +31,11 @@ logger = logging.getLogger(__name__)
 
 @dataclass
 class VesselComponent:
+    """One row of the vessel component register (one physical piece of equipment).
+
+    tag_number is the key that links everything together: step 2 copies it onto
+    every PMSection extracted for this component, and the job plans group by it.
+    """
     tag_number: str
     component_name: str
     supplier: str
@@ -50,11 +70,17 @@ REQUIRED_FIELDS = ["tag_number", "component_name", "supplier"]
 
 
 def _normalise_header(header: str) -> str:
+    """Lower-case a column header and turn '_' / '-' into spaces so that
+    'Tag_Number', 'tag-number' and 'Tag Number' all compare equal."""
     return str(header).strip().lower().replace("_", " ").replace("-", " ")
 
 
 def _map_columns(df: pd.DataFrame) -> dict:
-    """Returns {canonical_field: actual_df_column} for all matched columns."""
+    """Returns {canonical_field: actual_df_column} for all matched columns.
+
+    Aliases are tried in list order, so the first (most specific) alias that
+    exists in the sheet wins for each field.
+    """
     normalised = {_normalise_header(col): col for col in df.columns}
     mapping = {}
     for field_name, aliases in COLUMN_ALIASES.items():
@@ -97,6 +123,9 @@ def parse_excel(filepath: str) -> list[VesselComponent]:
 
     # ── Read the file ────────────────────────────────────────────────────────
     if ext in (".xlsx", ".xlsm", ".xls"):
+        # openpyxl is only used to list the sheet names so we can pick the right
+        # one; pandas then does the actual reading. dtype=str keeps tag numbers
+        # like "001" from being turned into the integer 1.
         wb = openpyxl.load_workbook(filepath, data_only=True)
         sheet_name = _find_component_sheet(wb)
         logger.info(f"  Using sheet: '{sheet_name}'")
@@ -127,6 +156,8 @@ def parse_excel(filepath: str) -> list[VesselComponent]:
     components = []
     skipped = 0
     for idx, row in df.iterrows():
+        # Small helper: read a canonical field from this row, or "" if the
+        # sheet has no column for it.
         def get(field_name: str) -> str:
             col = col_map.get(field_name)
             return str(row[col]).strip() if col and row[col] else ""

@@ -7,6 +7,16 @@ The current pipeline (CLI + server.py web app) instead generates ONE job plan
 per job via ``agent.jobplans.bundle_job_plans``. This module is retained only
 because ``agent.jobplans`` still imports the ``_set_cell_bg`` cell-shading
 helper from it. Prefer ``agent.jobplans`` for new code.
+
+What it would produce if called (generate_job_plan): ONE Word file covering
+all components — cover page, component register, PM tasks grouped by
+interval, a coverage summary and a sign-off page. It needs the component list
+from step 1, so it only works in component-list mode. Nothing in server.py or
+run_agent.py calls generate_job_plan() any more; only this file's own
+__main__ smoke-test does.
+
+Safe-to-delete note: before removing this file, move _set_cell_bg into
+agent/jobplans.py (and update the import there).
 """
 
 import os
@@ -59,6 +69,8 @@ INTERVAL_ORDER = [
 
 
 def _interval_sort_key(interval: str) -> int:
+    """Sort position of an interval string (daily first, overhaul last), based
+    on the first INTERVAL_ORDER keyword it contains; unknown intervals go last."""
     il = interval.lower()
     for i, kw in enumerate(INTERVAL_ORDER):
         if kw in il:
@@ -69,7 +81,12 @@ def _interval_sort_key(interval: str) -> int:
 # ── XML helpers ──────────────────────────────────────────────────────────────
 
 def _set_cell_bg(cell, hex_color: str):
-    """Set solid background fill on a table cell."""
+    """Set solid background fill on a table cell.
+
+    STILL IN USE: agent/jobplans.py imports this for the grey header bars and
+    striped spare-parts rows. python-docx has no API for cell shading, so it
+    writes the <w:shd> XML element directly.
+    """
     tc   = cell._tc
     tcPr = tc.get_or_add_tcPr()
     shd  = OxmlElement("w:shd")
@@ -93,6 +110,7 @@ def _add_bottom_border(paragraph, color_hex: str = "003580", size: int = 12):
 
 
 def _set_col_width(table, col_idx: int, width_cm: float):
+    """Set one column's width (Word needs it set on every cell in the column)."""
     for row in table.rows:
         cell = row.cells[col_idx]
         cell.width = Cm(width_cm)
@@ -166,7 +184,8 @@ def _add_cover_page(doc: Document, vessel_name: str, prep_by: str, doc_number: s
 
 
 def _add_section_header(doc: Document, title: str, level: int = 1):
-    style = f"Heading {level}"
+    """Add a Word heading at `level`, coloured Damen blue."""
+    style =f"Heading {level}"
     p = doc.add_heading(title, level=level)
     run = p.runs[0] if p.runs else p.add_run(title)
     run.font.color.rgb = DAMEN_BLUE

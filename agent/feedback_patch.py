@@ -31,6 +31,19 @@ Usage
       component_tag="lube_oil_filter",
   )
   # prefix is injected at the top of the user prompt.
+
+Where it fits (the feedback loop):
+    1. A reviewer edits a job in the web UI and the browser (web/app.js) POSTs
+       the before/after values to the feedback endpoint in server.py.
+    2. server.py calls get_patch_store().record_correction(...), which appends
+       one JSON line to logs/feedback.jsonl.
+    3. On the next extraction, agent/step2_analyze_manuals.py calls
+       get_patch_store().reload() to pick up new lines, then
+       build_patch_prompt(...) to prepend the most similar past corrections
+       to the AI prompt.
+
+    logs/feedback.jsonl is git-ignored (it contains extraction content). To
+    "reset" what the agent has learned, delete or edit that file.
 """
 
 import json
@@ -148,6 +161,7 @@ class FeedbackPatchStore:
         return SequenceMatcher(None, _norm(a), _norm(b)).ratio()
 
     def _score(self, patch: dict, equipment_class: str, component_tag: str) -> float:
+        """Relevance (0–1) of a stored correction to the equipment being extracted now."""
         eq_sim   = self._sim(patch.get("equipment_class", ""), equipment_class)
         comp_sim = self._sim(patch.get("component_tag", ""), component_tag)
         # Component tag weighted higher: a wrong interval on a different component
@@ -212,6 +226,9 @@ _store_lock = Lock()
 def get_patch_store(feedback_path: str = _FEEDBACK_PATH) -> FeedbackPatchStore:
     """Return the module-level singleton FeedbackPatchStore (lazy init)."""
     global _store
+    # Double-checked locking: the cheap unlocked check avoids taking the lock on
+    # every call; the second check inside the lock stops two threads that both
+    # saw None from each creating their own store.
     if _store is None:
         with _store_lock:
             if _store is None:

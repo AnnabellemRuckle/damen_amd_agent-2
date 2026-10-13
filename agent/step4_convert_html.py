@@ -5,6 +5,16 @@ agent/step4_convert_html.py
 HTML review document. The current pipeline produces per-job Maximo HTML via
 ``agent.jobplans`` (see ``finalize_html`` / ``bundle_job_plans``) and no longer
 uses this module. Retained for backward compatibility only.
+
+Nothing in server.py, run_agent.py or the rest of agent/ imports this file.
+Its public function is convert_to_html(components, pm_sections, ...), which
+builds one long HTML page (cover, component register, tasks grouped by
+interval with a side nav, coverage matrix, sign-off table) using the CSS and
+JavaScript in HTML_HEAD / HTML_FOOT below, with the Damen logo embedded as
+base64 so the file works offline.
+
+Note: unlike agent/jobplans.py, the builders here insert text into the HTML
+WITHOUT escaping it. Escape values (html.escape) before reviving this module.
 """
 
 import os
@@ -53,6 +63,7 @@ INTERVAL_ORDER = [
 
 
 def _interval_key(interval: str) -> int:
+    """Sort position of an interval (daily first ... overhaul last); unknown → last."""
     il = interval.lower()
     for i, kw in enumerate(INTERVAL_ORDER):
         if kw in il:
@@ -61,6 +72,7 @@ def _interval_key(interval: str) -> int:
 
 
 def _crit_style(criticality: str) -> str:
+    """Inline CSS for a coloured criticality pill (Critical/High/Medium/Low)."""
     color, bg = CRIT_COLORS.get(criticality, ("#333", "#f5f5f5"))
     return f"color:{color};background:{bg};padding:2px 8px;border-radius:3px;font-size:11px;font-weight:600"
 
@@ -351,6 +363,7 @@ window.addEventListener('scroll', () => {{
 # ── Builder functions ─────────────────────────────────────────────────────────
 
 def _meta_item(label: str, value: str) -> str:
+    """One label/value box in the cover page's metadata grid."""
     return (f'<div class="meta-item">'
             f'<div class="meta-label">{label}</div>'
             f'<div class="meta-value">{value}</div>'
@@ -358,6 +371,8 @@ def _meta_item(label: str, value: str) -> str:
 
 
 def _build_nav(intervals: list[str]) -> str:
+    """Left-hand navigation: fixed section links plus one link per interval group.
+    The #interval-<slug> anchors must match the ids made in _build_pm_tasks."""
     links = []
     links.append('<div class="nav-section">Sections</div>')
     links.append('<a href="#cover">Cover Page</a>')
@@ -373,6 +388,9 @@ def _build_nav(intervals: list[str]) -> str:
 
 def _build_cover(vessel_name: str, doc_number: str, prep_by: str,
                  n_components: int, n_tasks: int) -> str:
+    """Cover card: draft warning, logo, document metadata and headline counts.
+    The '—' stats (stat-sections / stat-intervals) are filled in by a small
+    <script> that convert_to_html() appends at the end of the page."""
     cover_logo = _logo_img_tag(height=56, style="margin:0 auto 8px;max-width:220px;object-fit:contain;")
     return f"""
 <div class="card" id="cover" data-section="cover">
@@ -406,6 +424,7 @@ def _build_cover(vessel_name: str, doc_number: str, prep_by: str,
 
 
 def _build_component_register(components: list) -> str:
+    """Section 1: table of every VesselComponent from the Excel register."""
     rows = ""
     for c in components:
         crit = c.criticality
@@ -525,6 +544,8 @@ def _build_pm_tasks(pm_sections: list, components: list) -> tuple[str, list[str]
 
 
 def _build_summary(components: list, pm_sections: list) -> str:
+    """Section 3: coverage matrix — for each component, how many intervals and
+    tasks were found, highlighting components with NO maintenance extracted."""
     comp_intervals: dict[str, set] = {}
     comp_tasks:     dict[str, int] = {}
     comp_manuals:   dict[str, set] = {}
@@ -572,6 +593,7 @@ def _build_summary(components: list, pm_sections: list) -> str:
 
 
 def _build_signoff() -> str:
+    """Section 4: blank approval table (preparer, reviewer, chief engineer, PMS entry)."""
     rows = ""
     roles = [
         ("Prepared By (AMD Agent)", "Automated — AI Generated", ""),

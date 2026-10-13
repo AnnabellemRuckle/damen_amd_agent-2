@@ -7,6 +7,17 @@ All environment-derived settings live here so the rest of the codebase reads a
 single `Config` object instead of scattered `os.environ.get(...)` calls. Load
 once with `Config.load()` (it also reads a local `.env` if python-dotenv is
 installed). See `.env.example` for the full list of variables.
+
+Where it fits:
+    Almost every module imports the module-level `CONFIG` instance created at
+    the bottom of this file (step2_analyze_manuals, guidelines, jobplans,
+    table_extract, flowchart_extract, server, ...). Because CONFIG is built at
+    import time, changes to `.env` only take effect after restarting the
+    server / CLI. server.py prints the resolved values at startup (the
+    "Damen AMD agent runtime" block) and exposes them on GET /api/health.
+
+To add a new setting: add a field to `Config`, read it in `Config.load()`, and
+document it in `.env.example`.
 """
 
 from __future__ import annotations
@@ -107,6 +118,11 @@ class Config:
     # 40 flagged jobs meant 120 extra calls. Only the least confident jobs are
     # checked. 0 disables the pass entirely.
     max_coherence_sections: int = 8
+    # LOTO / isolation is covered by the Damen safety guidelines that the DAMEN
+    # General Warning already points to (AMD engineer feedback), so job plans no
+    # longer add their own "Isolation Required (LOTO)" section or step labels.
+    # Set true to bring them back.
+    include_loto: bool = False
     # Reject uploads larger than this (MB). 0 = no limit. Very large manuals can
     # exhaust memory on a small host before producing anything.
     max_upload_mb: int = 0
@@ -154,6 +170,7 @@ class Config:
             max_extraction_chunks=max(1, _env_int("AMD_MAX_EXTRACTION_CHUNKS", 5)),
             max_triage_chunks=max(1, _env_int("AMD_MAX_TRIAGE_CHUNKS", 8)),
             max_coherence_sections=max(0, _env_int("AMD_MAX_COHERENCE_SECTIONS", 8)),
+            include_loto=_env_bool("AMD_INCLUDE_LOTO", False),
             output_dir=os.environ.get("AMD_OUTPUT_DIR", ""),
             output_keep_runs=_env_int("AMD_OUTPUT_KEEP_RUNS", 200),
             guidelines_path=os.environ.get("DAMEN_GUIDELINES_PATH", ""),

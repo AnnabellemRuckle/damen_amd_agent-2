@@ -10,6 +10,21 @@ influences extraction.
 Search order for the guidelines file:
   1. Config.guidelines_path / DAMEN_GUIDELINES_PATH  (file path or directory)
   2. <project_root>/guidelines/  folder
+
+Where it fits:
+    get_guidelines_prompt() is called by agent/step2_analyze_manuals.py when it
+    builds the system prompt for every extraction call to Azure OpenAI. Editing
+    the rule text in this file therefore changes what the AI extracts on the
+    next run — no other code change is needed.
+
+    Most of this file is two large prompt strings:
+        _GUIDELINES_RULES   — general Damen rules (title verbs, labor levels, ...)
+        _FIELD_INSTRUCTIONS — one block per JSON field the AI must return, which
+                              maps 1:1 onto the PMSection dataclass in step 2 and
+                              onto the sections of the Word job plan (jobplans.py).
+
+    The result is cached (lru_cache), so the .docx is read once per process.
+    Restart the server after adding or changing the guidelines .docx.
 """
 
 import os
@@ -24,6 +39,11 @@ _GUIDELINE_FILENAME = "Create maintenance tasks Guidelines_Maximo 2.0.docx"
 
 
 def _candidate_paths() -> list[str]:
+    """Places to look for the guidelines .docx, in priority order.
+
+    DAMEN_GUIDELINES_PATH may be the file itself or the folder containing it,
+    so both interpretations are added.
+    """
     candidates = []
     env = (CONFIG.guidelines_path or os.environ.get("DAMEN_GUIDELINES_PATH", "")).strip()
     if env:
@@ -35,6 +55,7 @@ def _candidate_paths() -> list[str]:
 
 
 def _read_docx(path: str) -> str:
+    """Return the non-empty paragraphs of a Word document as plain text."""
     from docx import Document
     doc = Document(path)
     return "\n".join(p.text.strip() for p in doc.paragraphs if p.text.strip())
@@ -64,8 +85,11 @@ def get_guidelines_prompt() -> str:
                     logger.info(f"Damen guidelines loaded from: {path}")
             except Exception as e:
                 logger.warning(f"Could not read guidelines at {path}: {e}")
+            # Stop at the first file that exists, even if reading it failed.
             break
     else:
+        # for/else: this branch runs only when the loop finished WITHOUT a
+        # `break`, i.e. none of the candidate paths existed.
         logger.warning(
             "Damen guidelines .docx not found — using built-in rule summary. "
             f"Set DAMEN_GUIDELINES_PATH or place the file in guidelines/{_GUIDELINE_FILENAME}"

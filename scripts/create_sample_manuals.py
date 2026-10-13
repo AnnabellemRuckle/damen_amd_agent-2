@@ -1,20 +1,62 @@
 """
 Creates realistic sample supplier manual PDFs for testing.
 Simulates actual supplier documentation structure with PM sections.
+
+What it is for:
+    Generates the four synthetic manuals (MAN B&W main engine, Caterpillar
+    generator, Grundfos pump, Alfa Laval separator) that live in
+    input/manuals/. They are invented text, not real OEM documents, which is
+    why they can be committed to git, and several tests depend on them. The
+    files ALREADY EXIST in input/manuals/, so you normally never need to run
+    this. The manual content itself is the MANUALS list below.
+
+How it works:
+    Writes one PDF per entry in MANUALS with create_pdf_with_fpdf() (fpdf2 is
+    in requirements.txt). If fpdf2 is missing, writes plain .txt versions
+    instead.
+
+Run (from anywhere — paths are resolved relative to the project):
+    python scripts/create_sample_manuals.py                 # write missing files only
+    python scripts/create_sample_manuals.py --force         # overwrite existing files
+    python scripts/create_sample_manuals.py --out some/dir  # write elsewhere
+
+Existing files are skipped unless --force is given, because the tests and the
+gold records in tests/gold/ depend on the committed sample manuals. To try
+changes to MANUALS without touching them, use --out with a scratch folder.
 """
 import os
+import argparse
+import importlib.util
 
-try:
-    from reportlab.lib.pagesizes import A4
-    from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
-    from reportlab.lib.units import cm
-    from reportlab.lib import colors
-    from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, PageBreak
-    from reportlab.lib.enums import TA_CENTER, TA_LEFT
-    HAS_REPORTLAB = True
-except ImportError:
-    HAS_REPORTLAB = False
+# Project root = the folder above scripts/, so the default output location
+# works no matter which directory the script is launched from.
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DEFAULT_OUT_DIR = os.path.join(PROJECT_ROOT, "input", "manuals")
 
+# fpdf2's built-in Helvetica font only covers Latin-1, and these characters in
+# MANUALS fall outside it (printing them raises FPDFUnicodeEncodingException).
+# They are swapped for plain equivalents in the PDF only; MANUALS is unchanged.
+_PDF_REPLACEMENTS = {
+    "–": "-",      # – en dash
+    "—": "-",      # — em dash
+    "→": "->",     # → arrow
+    "Ω": "Ohm",    # Ω ohm sign (Greek capital omega)
+}
+
+
+def _pdf_safe(text: str) -> str:
+    """Make text printable with fpdf2's built-in Latin-1 fonts."""
+    for char, repl in _PDF_REPLACEMENTS.items():
+        text = text.replace(char, repl)
+    # Anything else outside Latin-1 becomes '?' instead of crashing the run.
+    return text.encode("latin-1", "replace").decode("latin-1")
+
+# Each entry becomes one manual file:
+#   filename   — output file name (matches the files in input/manuals/)
+#   supplier / product — printed on the title block
+#   components — tag numbers from input/vessel_components.xlsx this manual covers
+#   sections   — list of (heading, [paragraphs]); "- " lines become bullets,
+#                "" adds vertical space, "7.1 ..." style lines become sub-headings
 MANUALS = [
     {
         "filename": "MAN_BW_6S60ME_C10_5_Operating_Manual.pdf",
@@ -232,26 +274,36 @@ MANUALS = [
 ]
 
 def create_pdf_with_fpdf(manual, output_dir):
-    """Creates PDF using fpdf2 library."""
+    """Creates PDF using fpdf2 library.
+
+    Renders one MANUALS entry as: title block → blue rule → each section as a
+    shaded heading followed by its paragraphs. Returns the written file path.
+    """
     from fpdf import FPDF
-    
-    pdf = FPDF()
-    pdf.set_auto_page_break(auto=True, margin=2*cm)
+    from fpdf.enums import XPos, YPos
+
+    # new_x/new_y = "then move to the start of the next line" (replaces the
+    # deprecated ln=True argument).
+    NEXT_LINE = dict(new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+
+    pdf = FPDF()                 # default unit is millimetres
+    pdf.set_auto_page_break(auto=True, margin=20)   # 2 cm bottom margin
     pdf.add_page()
-    
+
     # Title page
     pdf.set_font("Helvetica", "B", 16)
     pdf.set_text_color(0, 53, 128)  # Damen blue
-    pdf.cell(0, 12, manual["supplier"], ln=True, align="C")
+    pdf.cell(0, 12, _pdf_safe(manual["supplier"]), align="C", **NEXT_LINE)
     pdf.set_font("Helvetica", "B", 13)
     pdf.set_text_color(0, 0, 0)
-    pdf.multi_cell(0, 8, manual["product"], align="C")
+    pdf.multi_cell(0, 8, _pdf_safe(manual["product"]), align="C")
     pdf.ln(4)
     pdf.set_font("Helvetica", "", 10)
     pdf.set_text_color(100, 100, 100)
-    pdf.cell(0, 8, "Technical Service & Maintenance Manual", ln=True, align="C")
-    pdf.cell(0, 6, f"Document Reference: {manual['filename'].replace('.pdf','')}", ln=True, align="C")
-    pdf.cell(0, 6, "Components: " + ", ".join(manual["components"]), ln=True, align="C")
+    pdf.cell(0, 8, "Technical Service & Maintenance Manual", align="C", **NEXT_LINE)
+    pdf.cell(0, 6, f"Document Reference: {manual['filename'].replace('.pdf','')}",
+             align="C", **NEXT_LINE)
+    pdf.cell(0, 6, "Components: " + ", ".join(manual["components"]), align="C", **NEXT_LINE)
     pdf.ln(6)
     
     # Horizontal rule
@@ -265,13 +317,14 @@ def create_pdf_with_fpdf(manual, output_dir):
         pdf.set_font("Helvetica", "B", 12)
         pdf.set_text_color(0, 53, 128)
         pdf.set_fill_color(230, 241, 251)
-        pdf.cell(0, 8, section_title, ln=True, fill=True)
+        pdf.cell(0, 8, _pdf_safe(section_title), fill=True, **NEXT_LINE)
         pdf.ln(2)
-        
+
         for para in paragraphs:
             if para == "":
                 pdf.ln(3)
                 continue
+            para = _pdf_safe(para)
             pdf.set_font("Helvetica", "", 9)
             pdf.set_text_color(30, 30, 30)
             if para.startswith("- "):
@@ -292,27 +345,49 @@ def create_pdf_with_fpdf(manual, output_dir):
     pdf.output(path)
     return path
 
-# Try fpdf2, fall back to plain text files
-try:
-    import subprocess
-    subprocess.run(["pip", "install", "fpdf2", "--break-system-packages", "-q"], check=True, capture_output=True)
-    from fpdf import FPDF
-    
-    for manual in MANUALS:
-        path = create_pdf_with_fpdf(manual, "/home/claude/damen_amd_agent/input/manuals")
-        print(f"Created PDF: {os.path.basename(path)}")
+def create_txt(manual, output_dir):
+    """Fallback when fpdf2 is unavailable: write the manual as a plain .txt
+    file (step 2 can read .txt manuals directly). Returns the written path."""
+    path = os.path.join(output_dir, manual["filename"].replace(".pdf", ".txt"))
+    # UTF-8 explicitly: the Windows default (cp1252) cannot encode Ω or →.
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(f"{manual['supplier']}\n{manual['product']}\n\n")
+        for section_title, paragraphs in manual["sections"]:
+            f.write(f"\n{section_title}\n{'='*len(section_title)}\n")
+            for para in paragraphs:
+                f.write(para + "\n")
+    return path
 
-except Exception as e:
-    # Fallback: create text files that pdfplumber-compatible
-    print(f"fpdf2 not available ({e}), creating .txt files as fallback")
-    for manual in MANUALS:
-        path = os.path.join("/home/claude/damen_amd_agent/input/manuals", manual["filename"].replace(".pdf", ".txt"))
-        with open(path, "w") as f:
-            f.write(f"{manual['supplier']}\n{manual['product']}\n\n")
-            for section_title, paragraphs in manual["sections"]:
-                f.write(f"\n{section_title}\n{'='*len(section_title)}\n")
-                for para in paragraphs:
-                    f.write(para + "\n")
-        print(f"Created text: {os.path.basename(path)}")
 
-print("Sample manuals ready.")
+def main():
+    """Parse options, then write every manual in MANUALS to the output folder."""
+    parser = argparse.ArgumentParser(description="Generate the synthetic sample manuals.")
+    parser.add_argument("--out", default=DEFAULT_OUT_DIR,
+                        help=f"Output folder (default: {DEFAULT_OUT_DIR})")
+    parser.add_argument("--force", action="store_true",
+                        help="Overwrite files that already exist")
+    args = parser.parse_args()
+    os.makedirs(args.out, exist_ok=True)
+
+    # fpdf2 is a project dependency (requirements.txt). If it is missing, fall
+    # back to .txt rather than installing packages behind the user's back.
+    if importlib.util.find_spec("fpdf") is not None:
+        writer, ext = create_pdf_with_fpdf, ".pdf"
+    else:
+        print("fpdf2 is not installed (pip install -r requirements.txt) - "
+              "writing .txt files instead.")
+        writer, ext = create_txt, ".txt"
+
+    for manual in MANUALS:
+        target = os.path.join(args.out, manual["filename"].replace(".pdf", ext))
+        if os.path.exists(target) and not args.force:
+            print(f"Skipped (exists, use --force to overwrite): {os.path.basename(target)}")
+            continue
+        path = writer(manual, args.out)
+        print(f"Created: {path}")
+
+    print("Sample manuals ready.")
+
+
+if __name__ == "__main__":
+    main()

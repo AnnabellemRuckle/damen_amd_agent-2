@@ -19,6 +19,58 @@ Human-in-the-loop flow (3 steps):
 Run:
     pip install -r requirements.txt
     python server.py            # → http://127.0.0.1:7860
+
+────────────────────────────────────────────────────────────────────────────
+HOW A RUN FLOWS THROUGH THIS FILE
+────────────────────────────────────────────────────────────────────────────
+  Browser (web/index.html + web/app.js)            server.py
+  ─────────────────────────────────────            ─────────
+  1. Upload manuals, click Extract  ──POST /api/extract──►  save uploads to a temp
+                                                            dir, start a background
+                                                            thread (_bg) that calls
+                                                            agent.step2 ...auto(),
+                                                            return {session} at once
+  2. Poll every ~2 s               ──GET /api/status/{sid}─► _PROGRESS[sid]
+     (optional Stop button)        ──POST /api/cancel/{sid}► sets a threading.Event
+     When status == "done", the response holds the job list for review.
+  3. Review / edit / approve jobs  ──POST /api/generate-docs► apply edits, then
+                                                            agent.jobplans.bundle_docx_only()
+     Edits are also sent to        ──POST /api/feedback────► logs/feedback.jsonl +
+                                                            agent.feedback_patch store
+  4. Approve the Word docs         ──POST /api/generate-html► agent.jobplans.finalize_html()
+                                                            → HTML + index + ZIP,
+                                                            appended to history.jsonl
+  5. Download                      ──GET /api/file/{sid}/{name}
+
+  Other endpoints:
+    GET /                         serves web/index.html
+    GET /api/health               runtime report (which optional parts are active)
+    GET /api/history              past exports (from <output_dir>/history.jsonl)
+    GET /api/manual/{sid}/{name}  re-serves an uploaded PDF for side-by-side viewing
+    GET /api/feedback/summary     aggregate stats over logs/feedback.jsonl
+    /web/*, /assets/*             static files (JS, CSS, logo)
+
+STATE (all in memory — this is why the app must run as ONE worker process)
+    _PROGRESS[sid]  progress/status of an extraction, polled by the browser.
+                    Keys starting with "_" are internal and never sent out.
+    SESSIONS[sid]   created when an extraction finishes; holds the PMSection
+                    list, approved jobs and output folder for steps 3–5.
+    Both are dropped after 24 h by _session_cleanup_loop(). A server restart
+    loses in-flight sessions, but generated files survive on disk.
+
+FILES ON DISK
+    <temp>/damen_<sid>_*/manuals/   uploaded manuals (deleted with the session)
+    output/sessions/<date>_<vessel>_<sid>/  generated .docx / .html / ZIP (durable;
+                                    location set by AMD_OUTPUT_DIR, pruned to
+                                    AMD_OUTPUT_KEEP_RUNS folders)
+    output/sessions/history.jsonl  one line per completed export
+    logs/server_err.log            rotating server log
+    logs/feedback.jsonl            reviewer edits / rejections
+
+DEMO vs LIVE
+    The UI's Demo mode (dry_run=true) skips Azure entirely and returns three
+    hard-coded separator jobs from _dry_run_sections() — useful for trying the
+    workflow without an API key or cost.
 """
 
 import os
@@ -35,6 +87,8 @@ from contextlib import asynccontextmanager
 from datetime import date, datetime
 from typing import Optional
 
+# Load .env BEFORE importing the agent package, because agent.config reads the
+# environment once at import time.
 try:
     from dotenv import load_dotenv
     load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
@@ -177,6 +231,7 @@ def _begin_usage_window(budget: float) -> dict:
 
 
 def _end_usage_window() -> None:
+    """Mark a run's cost window as finished (pairs with _begin_usage_window)."""
     global _ACTIVE_EXTRACTIONS
     with _USAGE_GUARD:
         _ACTIVE_EXTRACTIONS = max(0, _ACTIVE_EXTRACTIONS - 1)
@@ -361,21 +416,30 @@ def _session_cleanup_loop():
             logger.info("Orphaned extraction %s cleaned up.", sid)
 
 
+# Started at import time; daemon=True means it dies with the server process.
 threading.Thread(target=_session_cleanup_loop, daemon=True).start()
 
 
 # ── Request models ────────────────────────────────────────────────────────────
+# Pydantic models describing the JSON bodies the browser sends. FastAPI
+# validates incoming requests against them and returns 422 on a mismatch.
 
 class ApproveJobsBody(BaseModel):
+    """Body of POST /api/generate-docs: which extracted jobs to keep, the
+    reviewer's edits to them, and any jobs the reviewer typed in by hand."""
     session: str
     approved_indices: list[int]
     edits: dict = {}          # {str(original_index): {title, interval, labor, criteria, steps}}
     manual_jobs: list[dict] = []  # jobs added manually by the engineer in the UI
 
 class FinalizeBody(BaseModel):
+    """Body of POST /api/generate-html: just the session id."""
     session: str
 
 class FeedbackEvent(BaseModel):
+    """Body of POST /api/feedback: one reviewer edit or rejection of a job,
+    sent by web/app.js. Feeds both logs/feedback.jsonl and the correction
+    store that is replayed into future AI prompts."""
     session_id: str
     job_index: int
     component_tag: str
@@ -399,6 +463,8 @@ class FeedbackEvent(BaseModel):
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
 def _inner_html(path: str) -> str:
+    """Return just the Maximo-pasteable part of a generated .html file (between
+    the 'COPY FROM HERE' / 'COPY TO HERE' comments) for the in-page preview."""
     try:
         txt = open(path, encoding="utf-8").read()
     except Exception:
@@ -410,6 +476,8 @@ def _inner_html(path: str) -> str:
 
 
 def _dry_run_sections(manual_name: str) -> list[PMSection]:
+    """Three fixed example jobs used by Demo mode — no AI call, no cost.
+    Whatever manual was uploaded, these same separator jobs are returned."""
     jobs = [
         dict(title="Drain Separator Manually", proc="Drain Condensate from Separator",
              interval="1 Day(s)", labor="OLM - CHIEF", criteria="Sailing", duration="0.1 hours",
@@ -473,7 +541,12 @@ def _low_confidence_fields(sec: PMSection) -> list[str]:
 
 
 def _section_to_job_summary(i: int, sec: PMSection) -> dict:
-    """Compact dict shown to the user for review."""
+    """Compact dict shown to the user for review.
+
+    This is the JSON shape web/app.js renders in the review table. `index` is
+    the job's position in SESSIONS[sid]["sections"]; the browser sends it back
+    in approved_indices / edits so the server knows which job is meant.
+    """
     spare = getattr(sec, "spare_parts", []) or []
     return {
         "index": i,
@@ -510,7 +583,10 @@ def _section_to_job_summary(i: int, sec: PMSection) -> dict:
         "needs_review":      bool(getattr(sec, "needs_review", False)),
         # ── Round 6 fields ───────────────────────────────────
         "step_types":        getattr(sec, "step_types", []) or [],
-        "requires_isolation": getattr(sec, "requires_isolation", False),
+        # Hidden unless AMD_INCLUDE_LOTO: LOTO is covered by the Damen safety
+        # guidelines, so the review screen does not tag jobs with it.
+        "requires_isolation": bool(CONFIG.include_loto
+                                   and getattr(sec, "requires_isolation", False)),
         "isolation_type":    getattr(sec, "isolation_type", "") or "",
         "phase_1_interval":  getattr(sec, "phase_1_interval", "") or "",
         "interval_conjunction": getattr(sec, "interval_conjunction", "") or "",
@@ -522,6 +598,7 @@ def _section_to_job_summary(i: int, sec: PMSection) -> dict:
 
 @app.get("/", response_class=HTMLResponse)
 def index():
+    """Serve the single-page web UI."""
     with open(os.path.join(WEB_DIR, "index.html"), encoding="utf-8") as f:
         return f.read()
 
@@ -538,7 +615,16 @@ async def extract(
     azure_deployment: str = Form(""),
     max_cost:         str = Form("0"),
 ):
-    """Step 1: extract PM jobs from uploaded manuals and return them for user review."""
+    """Step 1: extract PM jobs from uploaded manuals and return them for user review.
+
+    Returns immediately with {"session": sid, "status": "running"}. The real
+    work runs in a background thread (_bg below) because extraction can take
+    minutes; the browser polls GET /api/status/{sid} for progress and, at the
+    end, the job list. Form fields left blank fall back to the .env values.
+    An Excel register, if uploaded, is only used afterwards to report which
+    listed components got no jobs ("not_covered") — extraction itself always
+    runs in auto-discovery mode here.
+    """
     sid     = uuid.uuid4().hex[:12]
     vessel_hint = (vessel or "").strip() or "vessel"
     workdir = tempfile.mkdtemp(prefix=f"damen_{sid}_")
@@ -633,6 +719,8 @@ async def extract(
         _budget = 0.0
 
     def _bg():
+        """Background worker: run extraction, then publish the result (or the
+        error) into _PROGRESS[_sid] and, on success, create SESSIONS[_sid]."""
         baseline: Optional[dict] = None
         try:
             manual_warnings: list[str] = []
@@ -648,6 +736,8 @@ async def extract(
                 baseline = _begin_usage_window(_budget)
 
                 def _cb(msg, **kw):
+                    """Progress callback handed to step 2: store the latest
+                    status message where /api/status can return it."""
                     state = _PROGRESS.get(_sid)
                     if state is not None:
                         state.update({"msg": msg, **kw})
@@ -801,7 +891,13 @@ async def cancel_extraction(sid: str):
 
 @app.post("/api/generate-docs")
 async def generate_docs(body: ApproveJobsBody):
-    """Step 2: generate Word .docx for the user-approved jobs only."""
+    """Step 2: generate Word .docx for the user-approved jobs only.
+
+    Takes copies of the approved PMSections, applies the reviewer's edits from
+    the UI, appends any hand-entered jobs, then calls
+    agent.jobplans.bundle_docx_only(). The edited copies are stored in
+    SESSIONS[sid]["approved_sections"] for the HTML step.
+    """
     sess = SESSIONS.get(body.session)
     if not sess:
         raise HTTPException(404, "Session not found or expired.")
@@ -1152,6 +1248,9 @@ async def feedback_summary():
 
 @app.get("/api/file/{sid}/{name}")
 def get_file(sid: str, name: str):
+    """Download one generated file (.docx, .html, index.html or job_plans.zip).
+    os.path.basename() strips any path parts so a request cannot reach files
+    outside the run's own output folder."""
     sess = SESSIONS.get(sid)
     # Output is durable, so a download link keeps working after the session has
     # expired or the server has restarted — previously both returned 404.
@@ -1176,6 +1275,7 @@ def get_manual(sid: str, name: str):
     if not os.path.isfile(path):
         raise HTTPException(404, "Manual not found.")
     def _iter():
+        """Yield the file in 64 KB pieces so large PDFs are not held in memory."""
         with open(path, "rb") as f:
             while chunk := f.read(65536):
                 yield chunk
@@ -1195,6 +1295,7 @@ def _runtime_report() -> dict:
     Damen guidelines were loaded. This reports it explicitly.
     """
     def _installed(module: str) -> bool:
+        """True if `module` can be imported (checked without importing it)."""
         import importlib.util
         try:
             return importlib.util.find_spec(module) is not None
@@ -1215,6 +1316,9 @@ def _runtime_report() -> dict:
         "ocr_engine": _find_tesseract() or "",
         "ocr_installed": _installed("ocrmypdf"),
         "translator_configured": bool(os.environ.get("AZURE_TRANSLATOR_KEY")),
+        # Only checks the default guidelines/ folder. A file supplied via
+        # DAMEN_GUIDELINES_PATH is still used by agent/guidelines.py, but shows
+        # as False here — check the startup log line instead in that case.
         "guidelines_docx_loaded": os.path.isfile(os.path.join(
             HERE, "guidelines", "Create maintenance tasks Guidelines_Maximo 2.0.docx")),
         "ai_cache_enabled": CONFIG.cache_enabled,
@@ -1222,6 +1326,8 @@ def _runtime_report() -> dict:
         "max_cost_usd": CONFIG.max_cost_usd,
         # Everything the browser needs to estimate a run's cost from local page
         # counts, without uploading the manual first.
+        # (max_completion_tokens below is capped at 4000 for this ESTIMATE only;
+        # real calls use the full CONFIG.max_completion_tokens.)
         "estimate": {
             "price_input_per_1k": CONFIG.price_input_per_1k,
             "price_output_per_1k": CONFIG.price_output_per_1k,
@@ -1244,6 +1350,7 @@ def health():
 
 
 def _log_runtime():
+    """Print the runtime report at startup (the 'Damen AMD agent runtime' block)."""
     rep = _runtime_report()
     logger.info("-- Damen AMD agent runtime --")
     for key, val in rep.items():
@@ -1258,6 +1365,8 @@ def _log_runtime():
     logger.info("-" * 29)
 
 
+# Static files: web/app.js and web/app.css are loaded by index.html from
+# /web/..., and the Damen logo from /assets/...
 if os.path.isdir(WEB_DIR):
     app.mount("/web", StaticFiles(directory=WEB_DIR), name="web")
 

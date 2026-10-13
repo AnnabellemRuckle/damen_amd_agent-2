@@ -16,6 +16,17 @@ Only vector-embedded flowcharts are processed. Scanned/rasterised flowcharts
 are already handled by the LLM-vision pass (images_b64 parameter).
 
 Dependencies: PyMuPDF (fitz) only — already a project dependency.
+
+Where it fits:
+    Called once per PDF by agent/step2_analyze_manuals.py (via
+    extract_flowcharts_from_pdf) while it is reading the manual's text. The
+    returned {page_index: text} blocks are appended to those pages' text before
+    the pages are scored and sent to the AI. If PyMuPDF is missing, or the
+    document is longer than AMD_FLOWCHART_MAX_PAGES, it returns {} and nothing
+    else changes.
+
+Coordinates: PyMuPDF uses PDF points (1/72 inch) with y increasing DOWNWARDS,
+so "higher y" means "lower on the page".
 """
 
 import logging
@@ -39,10 +50,12 @@ def _rect_area(rect) -> float:
 
 
 def _rect_center(rect) -> tuple[float, float]:
+    """Return the (x, y) midpoint of a rect."""
     return ((rect.x0 + rect.x1) / 2.0, (rect.y0 + rect.y1) / 2.0)
 
 
 def _dist(p1: tuple, p2: tuple) -> float:
+    """Straight-line (Euclidean) distance between two (x, y) points."""
     return ((p1[0] - p2[0]) ** 2 + (p1[1] - p2[1]) ** 2) ** 0.5
 
 
@@ -176,6 +189,7 @@ def _build_connections(fitz_page, shapes: list[dict],
     centers = [s["center"] for s in shapes]
 
     def nearest(pt: tuple) -> tuple[Optional[int], float]:
+        """Index of the shape whose centre is closest to `pt`, and that distance."""
         best_i, best_d = None, float("inf")
         for i, c in enumerate(centers):
             d = _dist(pt, c)
@@ -230,7 +244,12 @@ def _build_connections(fitz_page, shapes: list[dict],
 # ── Topological sort (Kahn's BFS — no networkx needed) ───────────────────────
 
 def _topological_sort(n: int, edges: list[tuple[int, int]]) -> list[int]:
-    """Return node indices in topological order, or spatial order on cycle."""
+    """Return node indices in topological order (every step after the steps
+    that point to it). On a cycle only the reachable prefix is returned; the
+    caller appends the remaining nodes in spatial order."""
+    # in_deg[i] = number of arrows pointing INTO shape i.
+    # Kahn's algorithm: repeatedly take a shape with no remaining incoming
+    # arrows, output it, and remove its outgoing arrows.
     in_deg = [0] * n
     adj: list[list[int]] = [[] for _ in range(n)]
     for src, dst in edges:

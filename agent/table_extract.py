@@ -19,6 +19,17 @@ Pipeline:
      as fallback for pages where Docling found nothing.
 
 Requires: pip install docling (already installed as of 2026-07-16).
+
+Where it fits:
+    OPTIONAL helper for step 2. The only caller is
+    agent/step2_analyze_manuals.py (a memoised wrapper around
+    extract_tables_docling). If Docling is not installed, or
+    AMD_ENABLE_DOCLING=false, everything here quietly returns an empty dict and
+    step 2 uses pdfplumber's tables instead — the pipeline still works, it just
+    reads complex merged-cell tables less accurately.
+
+    Docling is NOT in requirements.txt on purpose: it pulls in PyTorch (~2 GB).
+    It lives in requirements-optional.txt. See docs/AZURE_APP_SERVICE.md.
 """
 
 import logging
@@ -90,6 +101,8 @@ def _table_to_rows(table_item) -> list[list[str]]:
     # Initialise grid with empty strings.
     grid: list[list[str]] = [[""] * n_cols for _ in range(n_rows)]
 
+    # Each Docling cell knows the rectangle of grid positions it covers
+    # (start inclusive, end exclusive). Paint its text into every position.
     for cell in cells:
         r0 = cell.start_row_offset_idx
         r1 = cell.end_row_offset_idx

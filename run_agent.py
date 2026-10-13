@@ -34,6 +34,22 @@ Examples:
 
     # Batch: process every vessel folder under input/fleet/:
     python run_agent.py --batch input/fleet/ --output output/fleet/
+
+How it differs from the web app (server.py):
+    - No review step: every extracted job becomes a job plan straight away
+      (agent.jobplans.bundle_job_plans), so check the output before using it.
+    - With --excel it calls agent.step2.extract_pm_sections() (component-list
+      mode); without it, extract_pm_sections_auto() — the same function the
+      web app uses.
+    - Only .pdf and .txt manuals are picked up from --manuals (the web app
+      also accepts .docx).
+    - If no API key is found anywhere, it silently switches to dry-run.
+
+Credentials come from .env: importing agent.config (via the agent imports
+below) calls python-dotenv's load_dotenv(), which finds the project's .env.
+
+Outputs (in --output): the .docx / .html job plans, index.html,
+job_plans.zip, agent_run_report.json, and logs/agent_run_<timestamp>.log.
 """
 
 import os
@@ -58,6 +74,8 @@ from agent.jobplans              import bundle_job_plans
 # ── Logging setup ─────────────────────────────────────────────────────────────
 
 def _setup_logging(log_dir: str) -> str:
+    """Send log output to both the console and a new timestamped file in
+    `log_dir`. Returns the log file path."""
     os.makedirs(log_dir, exist_ok=True)
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     log_file  = os.path.join(log_dir, f"agent_run_{timestamp}.log")
@@ -83,7 +101,8 @@ logger = logging.getLogger(__name__)
 # ── CLI arguments ─────────────────────────────────────────────────────────────
 
 def _parse_args():
-    parser = argparse.ArgumentParser(
+    """Define and parse the command-line options (see the module docstring)."""
+    parser =argparse.ArgumentParser(
         description="Damen AMD Preventive Maintenance Agent",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=__doc__,
@@ -123,14 +142,16 @@ BANNER = """
 
 
 def _step_banner(n: int, title: str):
-    bar = "─" * 60
+    """Log a boxed 'STEP n: title' heading."""
+    bar ="─" * 60
     logger.info(f"\n┌{bar}┐")
     logger.info(f"│  STEP {n}: {title:<52} │")
     logger.info(f"└{bar}┘")
 
 
 def _elapsed(start: float) -> str:
-    secs = time.time() - start
+    """Seconds since `start`, formatted like '12.3s'."""
+    secs =time.time() - start
     return f"{secs:.1f}s"
 
 
@@ -142,7 +163,9 @@ def _progress(msg: str):
 # ── Validation helpers ────────────────────────────────────────────────────────
 
 def _check_api_key(api_key: str | None) -> str | None:
-    key = api_key or os.environ.get("AZURE_OPENAI_API_KEY")
+    """Return the API key from --api-key or the environment, or None.
+    run() treats None as 'force dry-run'."""
+    key =api_key or os.environ.get("AZURE_OPENAI_API_KEY")
     if not key:
         logger.warning(
             "No Azure OpenAI API key found. Set AZURE_OPENAI_API_KEY env var "
@@ -152,7 +175,9 @@ def _check_api_key(api_key: str | None) -> str | None:
 
 
 def _find_manuals(manual_dir: str) -> list[str]:
-    supported = (".pdf", ".txt")
+    """Sorted list of .pdf / .txt files directly inside `manual_dir`
+    (sub-folders are not searched)."""
+    supported =(".pdf", ".txt")
     if not os.path.isdir(manual_dir):
         raise FileNotFoundError(f"Manuals directory not found: {manual_dir}")
     paths = [
@@ -209,7 +234,9 @@ def _dry_run_pm_sections(manual_paths, components=None):
 # ── Result saver ──────────────────────────────────────────────────────────────
 
 def _save_json_report(run_data: dict, output_dir: str):
-    path = os.path.join(output_dir, "agent_run_report.json")
+    """Write the run summary (stats, errors, token usage, output paths) to
+    <output_dir>/agent_run_report.json."""
+    path =os.path.join(output_dir, "agent_run_report.json")
     with open(path, "w", encoding="utf-8") as f:
         json.dump(run_data, f, indent=2, default=str)
     logger.info(f"Run report saved: {path}")
@@ -340,7 +367,8 @@ def _process_vessel(*, manual_dir, output_dir, vessel, preparer, doc_prefix,
 # ── Summary banner ────────────────────────────────────────────────────────────
 
 def _summary_banner(run_data: dict, log_file: str):
-    sep = "═" * 60
+    """Log the boxed 'PIPELINE COMPLETE' summary at the end of a single-vessel run."""
+    sep ="═" * 60
     tel = run_data.get("telemetry", {})
     outs = run_data.get("outputs", {})
     logger.info(f"\n╔{sep}╗")
@@ -365,6 +393,10 @@ def _summary_banner(run_data: dict, log_file: str):
 # ── Main entry ────────────────────────────────────────────────────────────────
 
 def run(args=None):
+    """CLI main: set up logging and cost limits, then process either one vessel
+    or (with --batch) every sub-folder as its own vessel. Exits with code 1 if
+    a single-vessel run recorded any errors. Also exposed as the `damen-amd`
+    console command via pyproject.toml."""
     if args is None:
         args = _parse_args()
 

@@ -1,7 +1,86 @@
 """
 agent/step2_analyze_manuals.py
-Reads supplier PDF manuals, extracts all text, then uses Claude API to
+Reads supplier PDF manuals, extracts all text, then uses Azure OpenAI to
 identify and extract preventive maintenance sections for each vessel component.
+
+(Older comments and function names in this file still say "Claude" — e.g.
+_parse_claude_response — from an earlier version of the project. Every AI call
+here goes to the Azure OpenAI deployment named by AZURE_OPENAI_DEPLOYMENT.)
+
+This is STEP 2 of the pipeline and by far the largest module. It turns
+manual files into a list of PMSection objects (one per maintenance job), which
+agent/jobplans.py then turns into Word / HTML job plans.
+
+PUBLIC ENTRY POINTS
+    extract_pm_sections_auto(paths, ...)        ← used by server.py (web UI) and by
+                                                  run_agent.py when no Excel is given.
+                                                  The AI discovers the equipment itself.
+    extract_pm_sections(paths, components, ...) ← used by run_agent.py when a component
+                                                  register (step 1) is supplied. The AI
+                                                  is restricted to those components.
+    extract_manual_text(path)                   ← text extraction only (no AI); server.py
+                                                  also uses it to pre-check uploads.
+
+WHAT HAPPENS TO ONE MANUAL (extract_pm_sections_auto → _process_one)
+    1. Read text          extract_manual_text()
+                            .txt  → read as-is
+                            .docx → python-docx, synthetic [PAGE n] markers
+                            .pdf  → pdfplumber, page by page, producing
+                                    "[PAGE n]" blocks plus "[TABLE DATA]",
+                                    "[FOOTNOTES]" and "[FLOWCHART ...]" blocks.
+                                    Fallbacks: .txt sidecar → PyMuPDF →
+                                    Tesseract OCR → ocrmypdf.
+    2. Translate          (only if AZURE_TRANSLATOR_KEY is set and the text
+                            looks non-English) via Azure Translator REST API.
+    3. Select text        Small manual (<100k chars): _smart_select_text keeps
+                            the most maintenance-heavy pages.
+                          Large manual: _select_text_chunks runs a cheap AI
+                            "triage" call over page headings to find the
+                            maintenance pages, then packs them into ≤
+                            AMD_MAX_EXTRACTION_CHUNKS passes.
+    4. Images             Embedded figures (+ high-detail renders of complex
+                            table pages) are attached to the first AI call.
+    5. Build prompt       SYSTEM_PROMPT_AUTO + gold examples (input/examples/)
+                            + Damen guidelines (agent/guidelines.py).
+                          User prompt = selected text, annotated with
+                            [STEP n] / [SECTION: ...] tags, KEYTERMS, resolved
+                            "see Table X" references and past reviewer
+                            corrections (agent/feedback_patch.py).
+    6. AI call            _cached_ai_call → _call_with_retry → _create_completion.
+                            Responses are cached on disk in .cache/amd/ keyed by
+                            file hash + prompt, so re-runs are free.
+    7. Validate & repair  _validate_job_dict; invalid jobs get ONE targeted
+                            repair call (_build_correction_prompt).
+    8. Build PMSections   Raw dicts → PMSection, with source pages, figures,
+                            per-field page refs, confidence score and a
+                            "grounding" check that quotes really exist in the text.
+    9. Clean up           _normalize_and_validate (Maximo interval format,
+                            ontology names, blank labor/criteria) then
+                            _dedup_sections.
+   10. Quality passes     _run_judge_pass (LLM-as-judge flags) and, for the
+                            least confident jobs, _run_coherence_check.
+    After all manuals: _cross_manual_synthesis merges the same equipment found
+    in several manuals into one set of jobs (one extra AI call per component).
+
+COST AND SAFETY RAILS
+    USAGE (UsageTracker) counts tokens on every call and enforces
+    AMD_MAX_COST_USD. ExtractionCancelled lets the web UI's Stop button end a
+    run between pages / passes. _Heartbeat sends "still working" progress
+    messages to the UI during slow stages.
+
+FILES THIS MODULE READS / WRITES
+    input/examples/<nnn>/          gold-standard few-shot examples (read)
+    input/component_ontology.json  canonical equipment names (read)
+    .cache/amd/*.json              cached AI responses (read/write)
+    logs/confidence_features.jsonl confidence telemetry (append)
+
+FILE LAYOUT (search for the "# ──" banners)
+    errors & cost tracking → deployment adaptation → data structures (PMSection)
+    → PDF text extraction → OCR → figures → translation → page selection
+    → prompt helpers → AI call / parsing / validation → on-disk cache
+    → cross-manual synthesis → extract_pm_sections (component-list mode)
+    → SYSTEM_PROMPT_AUTO + gold examples → judge / coherence passes
+    → confidence scoring → normalisation & dedup → extract_pm_sections_auto
 """
 
 import os
@@ -42,6 +121,8 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 
+# Default model deployment name. Callers can override it per run; the web UI
+# and CLI both fall back to this when nothing else is given.
 AZURE_DEPLOYMENT = os.environ.get("AZURE_OPENAI_DEPLOYMENT", "gpt-4.1")
 
 # ── Token / cost telemetry ───────────────────────────────────────────────────
@@ -179,6 +260,7 @@ class UsageTracker:
         self.reset()
 
     def reset(self) -> None:
+        """Zero all counters (server.py does this at the start of each extraction)."""
         with self._lock:
             self.prompt_tokens = 0
             self.completion_tokens = 0
@@ -186,6 +268,7 @@ class UsageTracker:
             self.calls = 0
 
     def add(self, prompt: int, completion: int, total: int) -> None:
+        """Record the token counts reported by one API response."""
         with self._lock:
             self.prompt_tokens += int(prompt or 0)
             self.completion_tokens += int(completion or 0)
@@ -194,6 +277,7 @@ class UsageTracker:
 
     @property
     def estimated_cost_usd(self) -> float:
+        """Spend so far in USD, using the per-1k-token prices from Config."""
         return round(
             self.prompt_tokens / 1000.0 * self.price_input_per_1k
             + self.completion_tokens / 1000.0 * self.price_output_per_1k,
@@ -209,6 +293,7 @@ class UsageTracker:
             )
 
     def snapshot(self) -> dict:
+        """Current totals as a plain dict (shown as the cost badge in the UI)."""
         return {
             "api_calls": self.calls,
             "prompt_tokens": self.prompt_tokens,
@@ -255,6 +340,8 @@ class _Heartbeat:
         self._label = label
 
     def _run(self) -> None:
+        """Background thread body: push a message every `interval` seconds
+        until __exit__ sets the stop event."""
         while not self._stop.wait(self._interval):
             elapsed = int(time.time() - self._started)
             mins, secs = divmod(elapsed, 60)
@@ -400,6 +487,12 @@ def _record_usage(response) -> None:
 
 @dataclass
 class ManualText:
+    """The extracted text of one manual, as returned by extract_manual_text().
+
+    full_text is a single string of "[PAGE n]\\n..." blocks. Those page markers
+    are load-bearing: page selection, chunking, source-page references and
+    figure extraction all locate content by searching for them.
+    """
     filename: str
     filepath: str
     total_pages: int
@@ -416,6 +509,14 @@ class PMSection:
     Maps directly to a Damen Maximo job plan: `title`/`interval`/`tasks`(procedure)
     plus the optional template fields below (Labor, Criteria, etc.). Fields not
     found in the manual are left blank and completed manually in Maximo.
+
+    This is the central data object of the whole project:
+      - step 2 (this file) creates it from the AI's JSON (field names match the
+        JSON keys described in SYSTEM_PROMPT_AUTO / agent/guidelines.py),
+      - server.py sends it to the browser as JSON (to_dict) for review/editing
+        and rebuilds it from the edited JSON,
+      - agent/jobplans.py renders each one as a Word .docx and Maximo HTML.
+    Adding a field therefore usually means touching all three places.
     """
     component_tag: str
     component_name: str
@@ -464,6 +565,7 @@ class PMSection:
         return bool(self.confidence) and self.confidence < 0.6
 
     def to_dict(self) -> dict:
+        """All fields as a dict, minus the (large) base64 figure images."""
         d = asdict(self)
         d.pop("figure_b64", None)   # exclude large binary blobs from synthesis prompts
         return d
@@ -1387,6 +1489,7 @@ def _open_pdf_for_figures(filepath: str):
 
 
 def _close_quietly(doc) -> None:
+    """Close a PyMuPDF document, ignoring None and any error on close."""
     if doc is not None:
         try:
             doc.close()
@@ -1532,6 +1635,7 @@ def _azure_translate_chunks(text: str, key: str,
     pages = re.split(r"(?=\[PAGE \d+\])", text)
 
     def _call(batch: list[str]) -> str:
+        """POST one batch of pages to the Translator REST API, return English text."""
         combined = "\n\n".join(batch)
         body = json.dumps([{"text": combined}]).encode("utf-8")
         req  = urllib.request.Request(
@@ -1545,6 +1649,8 @@ def _azure_translate_chunks(text: str, key: str,
             result = json.loads(resp.read())
             return result[0]["translations"][0]["text"]
 
+    # Group whole pages into batches of up to ~45k characters (the API limit is
+    # 50k). If a batch fails, its original text is kept so nothing is lost.
     CHUNK = 45_000
     translated: list[str] = []
     batch: list[str] = []
@@ -1804,6 +1910,7 @@ def _smart_select_text(full_text: str, max_chars: int = 100_000) -> str:
     page_blocks = [b for b in re.split(r"(?=\[PAGE \d+\])", full_text) if b.strip()]
 
     def _score(text: str) -> tuple[int, int]:
+        """(maintenance-keyword hits, English function-word hits) for one page."""
         words = text.lower().split()
         if not words:
             return 0, 0
@@ -2226,6 +2333,11 @@ def _select_text_two_pass(full_text: str, client, deployment: str,
 
 
 # ── Claude AI extraction ─────────────────────────────────────────────────────
+# (Historical name — these are the Azure OpenAI calls.)
+#
+# SYSTEM_PROMPT is used only by extract_pm_sections() (component-list mode).
+# The web UI uses SYSTEM_PROMPT_AUTO further down. Both have the Damen
+# guidelines from agent/guidelines.py appended before being sent.
 
 SYSTEM_PROMPT = """You are a senior marine maintenance engineer at Damen Shipyards with 20 years of experience.
 You analyse supplier technical manuals and extract structured preventive maintenance (PM) data.
@@ -2337,6 +2449,11 @@ Return a JSON array as specified."""
 
 
 def _make_client(api_key: str, endpoint: str) -> OpenAI:
+    """Create the OpenAI SDK client pointed at the Azure endpoint.
+
+    AZURE_OPENAI_ENDPOINT must be the OpenAI-compatible base URL (ending in
+    /openai/v1), because the plain OpenAI client is used, not AzureOpenAI.
+    """
     return OpenAI(
         api_key=api_key,
         base_url=endpoint,
@@ -2410,6 +2527,8 @@ def _call_with_retry(client: OpenAI, messages: list,
                     n_table + n_diag, n_table, n_diag)
 
     full_messages = [{"role": "system", "content": sys_prompt}] + msgs
+    # Retry loop: rate limits (HTTP 429) wait 5s, 10s, 20s; other API errors
+    # wait 1s, 2s and re-raise on the final attempt.
     for attempt in range(max_retries):
         try:
             kwargs = dict(
@@ -2639,10 +2758,18 @@ def _coerce_job_list(data) -> list[dict]:
 # ── Manual extraction cache ──────────────────────────────────────────────────
 # Caches the raw model response per (file content, deployment, prompt) so that
 # re-running a batch after fixing one manual does not re-pay for the others.
+#
+# Files live in CONFIG.cache_dir (default .cache/amd/), one small JSON file per
+# AI response. Any change to the manual, the prompt (including the guidelines
+# text or gold examples) or the deployment produces a new key, so stale
+# answers are never reused. To force fresh AI calls, delete .cache/amd/ or set
+# AMD_CACHE_ENABLED=false. Bump _CACHE_VERSION to invalidate every entry.
 _CACHE_VERSION = "v2-jsonmode"
 
 
 def _file_sha256(path: str) -> str:
+    """SHA-256 of a file's bytes, read in 1 MB blocks so large PDFs are not
+    loaded into memory at once."""
     h = hashlib.sha256()
     with open(path, "rb") as f:
         for chunk in iter(lambda: f.read(1 << 20), b""):
@@ -2651,16 +2778,19 @@ def _file_sha256(path: str) -> str:
 
 
 def _cache_key(file_hash: str, deployment: str, prompt_hash: str) -> str:
+    """Combine everything that affects the AI's answer into one short key."""
     raw = f"{_CACHE_VERSION}|{deployment}|{file_hash}|{prompt_hash}"
     return hashlib.sha256(raw.encode()).hexdigest()[:32]
 
 
 def _cache_path(key: str) -> str:
+    """Path of the cache file for `key` (creates the cache folder if needed)."""
     os.makedirs(CONFIG.cache_dir, exist_ok=True)
     return os.path.join(CONFIG.cache_dir, f"{key}.json")
 
 
 def _cache_get(key: str) -> Optional[str]:
+    """Return the cached raw AI response for `key`, or None on miss / disabled."""
     if not CONFIG.cache_enabled:
         return None
     p = _cache_path(key)
@@ -2674,6 +2804,7 @@ def _cache_get(key: str) -> Optional[str]:
 
 
 def _cache_put(key: str, raw: str) -> None:
+    """Store a raw AI response under `key`. Best-effort: failures are ignored."""
     if not CONFIG.cache_enabled:
         return
     try:
@@ -2890,6 +3021,7 @@ def _fuzzy_component_group(groups: dict[str, list["PMSection"]],
     from difflib import SequenceMatcher
 
     def _norm(name: str) -> str:
+        """Reduce a component name to its generic lowercase words."""
         # Strip numeric suffixes and common brand words so "Hypersep SEP-01"
         # and "Centrifugal separator SEP-01" both become "separator"
         n = re.sub(r"\b[A-Z]{2,}-?\d+\b", "", name)      # remove part codes
@@ -2899,6 +3031,7 @@ def _fuzzy_component_group(groups: dict[str, list["PMSection"]],
         return n
 
     def _sim(a: str, b: str) -> float:
+        """0–1 similarity of two component names after normalisation."""
         return SequenceMatcher(None, _norm(a), _norm(b)).ratio()
 
     # Build canonical representative name per group (longest component_name)
@@ -2957,6 +3090,7 @@ def _cross_manual_synthesis(
         return all_sections
 
     def _key(s: PMSection) -> str:
+        """Grouping key: the tag, or the lower-cased name in auto mode."""
         if group_by_tag:
             return s.component_tag
         return s.component_name.lower().strip()
@@ -3002,6 +3136,10 @@ def extract_pm_sections(
     Returns:
         Flat list of PMSection objects across all manuals.
     """
+    # NOTE: this is the older, sequential, component-list path. It is only used
+    # by run_agent.py when --excel is supplied. It skips several steps that
+    # extract_pm_sections_auto() performs (multi-pass chunking, images in the
+    # prompt, validation/repair, judge and coherence passes, progress messages).
     key      = api_key       or os.environ.get("AZURE_OPENAI_API_KEY", "")
     endpoint = azure_endpoint or os.environ.get("AZURE_OPENAI_ENDPOINT", "")
     deploy   = azure_deployment or os.environ.get("AZURE_OPENAI_DEPLOYMENT", AZURE_DEPLOYMENT)
@@ -3141,6 +3279,11 @@ def extract_pm_sections(
 
 
 # ── Manual-only (auto) extraction — no component list required ────────────────
+# SYSTEM_PROMPT_AUTO is the main instruction set for the web UI's extraction.
+# It defines the JSON schema of each job (the keys map onto PMSection fields)
+# and contains a hard-coded worked example ("Example 1"). Extra examples are
+# appended at runtime from input/examples/ by _load_gold_examples(). Editing
+# this text changes extraction behaviour and invalidates the AI response cache.
 
 SYSTEM_PROMPT_AUTO = """You are a senior marine maintenance engineer at Damen Shipyards with 20 years of experience.
 Your task is to extract preventive maintenance (PM) jobs from a supplier manual with MAXIMUM FIDELITY
@@ -3750,6 +3893,7 @@ def _run_coherence_check(section: "PMSection", client, deployment: str) -> "PMSe
     })
 
     def _run_agent(agent_system: str) -> list[dict]:
+        """Ask one validator prompt for its list of issues ([] on any failure)."""
         try:
             resp = _create_completion(
                 client, deployment,
@@ -4026,6 +4170,13 @@ _CANONICAL_INTERVALS = frozenset({
     "Every 4000 running hours",
     "As Required",
 })
+
+
+
+
+
+
+
 
 
 def _normalize_interval(interval: str) -> str:
@@ -4324,6 +4475,18 @@ def _dedup_sections(sections: list["PMSection"]) -> list["PMSection"]:
     return result
 
 
+
+
+
+
+
+
+
+
+
+
+
+
 _KEYTERM_PATTERNS: list[re.Pattern] = [
     re.compile(r"\b(\d[\d,]*)\s*(?:running[- ]hours?|r\.?h\.?|hours?)\b", re.IGNORECASE),
     re.compile(r"\b(daily|weekly|monthly|quarterly|annually|yearly)\b", re.IGNORECASE),
@@ -4407,11 +4570,21 @@ def extract_pm_sections_auto(
     Manual-only extraction: read each manual and let Azure OpenAI identify the equipment
     AND its preventive-maintenance sections, with no pre-supplied component list.
 
+    This is the main extraction function — the web UI (server.py) always calls
+    this one. The numbered steps in the module docstring describe what happens
+    inside _process_one() for each manual.
+
     Args:
         manual_paths:      List of file paths to supplier manuals (PDF or TXT).
         api_key:           Azure OpenAI API key. Falls back to AZURE_OPENAI_API_KEY env var.
         azure_endpoint:    Azure OpenAI endpoint URL. Falls back to AZURE_OPENAI_ENDPOINT env var.
         azure_deployment:  Deployment name. Falls back to AZURE_DEPLOYMENT.
+        progress_callback: Called with short status strings ("Reading manual 1/3…").
+                           server.py stores these so the browser can poll them.
+        translator_key/_endpoint: Optional Azure Translator credentials.
+        cancel_event:      threading.Event; setting it stops the run (Stop button).
+        read_errors:       If given, gets one {filename, reason, advice} dict per
+                           manual that could not be read, for display in the UI.
 
     Returns:
         Flat list of PMSection objects across all manuals.
@@ -4446,6 +4619,7 @@ def extract_pm_sections_auto(
         try:
             with _Heartbeat(_push, f"Reading {filename} ({idx_m}/{total})") as hb:
                 def _page_progress(done, page_total):
+                    """Update the heartbeat text with the current page number."""
                     hb.set_label(f"Reading {filename} — page {done}/{page_total}")
                 manual = extract_manual_text(
                     manual_path, progress=_page_progress, cancel_event=cancel_event)
@@ -4660,6 +4834,8 @@ def extract_pm_sections_auto(
             logger.warning(f"  No PM jobs found in {filename} — likely a specification sheet")
             _push(f"No PM content found in {filename} (may be a product spec sheet — skipping)")
 
+        # Turn each raw job dict from the AI into a PMSection. (This mirrors
+        # _build_pmsection() but also fills per-field page refs and figures.)
         manual_sections: list[PMSection] = []
         _manual_images_extracted = 0   # per-manual image count cap
         _MAX_IMAGES_PER_MANUAL = 6     # at most 6 pages worth of images per manual

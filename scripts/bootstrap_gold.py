@@ -20,6 +20,18 @@ HOW TO RUN
 REQUIREMENTS
   AZURE_OPENAI_API_KEY and AZURE_OPENAI_ENDPOINT env vars must be set.
 
+  The script does not add the project root to sys.path, so the plain command
+  above fails with "No module named 'agent'". Run it from the project root
+  with PYTHONPATH set (PowerShell):
+      $env:PYTHONPATH = "."; python scripts/bootstrap_gold.py <manual.pdf>
+
+WHERE IT FITS
+  Builds "gold" (known-correct) answer files in tests/gold/ that the accuracy
+  tests (tests/test_gold_evaluation.py, tests/test_accuracy_benchmark.py,
+  tests/test_pipeline_accuracy_objective.py) compare live extraction
+  against. It reuses step 2's prompt-building helpers but calls the API
+  directly (no cache, no cost guardrail).
+
 COST ESTIMATE
   ~3 extraction calls per PDF (~$0.006–0.015 per manual depending on length).
 """
@@ -36,6 +48,8 @@ logger = logging.getLogger(__name__)
 GOLD_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "tests", "gold")
 os.makedirs(GOLD_DIR, exist_ok=True)
 
+# How "the same value" is judged per field when comparing passes: interval must
+# match exactly; component names and titles only need to be similar enough.
 FIELD_COMPARATORS = {
     "interval":  lambda a, b: a.strip().lower() == b.strip().lower(),
     "component": lambda a, b: (
@@ -46,6 +60,8 @@ FIELD_COMPARATORS = {
     ),
 }
 
+# The three independent passes. Only temperature differs; a reasoning
+# deployment that rejects `temperature` will make these calls fail.
 EXTRACTION_CONFIGS = [
     {"temperature": 0.0, "label": "pass-deterministic"},
     {"temperature": 0.3, "label": "pass-creative"},
@@ -122,7 +138,9 @@ def _extract_pass(manual_path: str, config: dict) -> list[dict]:
 
 
 def _field_match(val_a, val_b, field: str) -> bool:
-    cmp = FIELD_COMPARATORS.get(field)
+    """True if two passes agree on `field` (see FIELD_COMPARATORS; other
+    fields compare as case-insensitive strings)."""
+    cmp =FIELD_COMPARATORS.get(field)
     if cmp is None:
         return str(val_a).strip().lower() == str(val_b).strip().lower()
     try:
@@ -144,7 +162,8 @@ def _majority_vote(passes: list[list[dict]]) -> tuple[list[dict], list[dict]]:
     p0, p1, p2 = passes
 
     def _find_match(job: dict, candidates: list[dict]) -> dict | None:
-        tag = (job.get("component_tag") or "").lower()
+        """The job in `candidates` with the same component tag and interval."""
+        tag =(job.get("component_tag") or "").lower()
         interval = (job.get("interval") or "").lower()
         for c in candidates:
             if ((c.get("component_tag") or "").lower() == tag and
@@ -197,7 +216,9 @@ def _majority_vote(passes: list[list[dict]]) -> tuple[list[dict], list[dict]]:
 
 
 def bootstrap(manual_path: str) -> None:
-    stem = os.path.splitext(os.path.basename(manual_path))[0]
+    """Run the three passes on one manual, vote, and write the auto_gold and
+    review_queue JSON files into tests/gold/."""
+    stem =os.path.splitext(os.path.basename(manual_path))[0]
     logger.info("=== Bootstrapping gold records for: %s ===", stem)
 
     passes = []

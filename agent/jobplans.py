@@ -11,6 +11,27 @@ Per job it produces:
                      for the Maximo "long description" field.
 
 Consumes the PMSection objects from step2 (each PMSection == one job).
+
+Where it fits:
+    This is the OUTPUT stage. No AI calls happen here — it only formats data.
+
+    Web UI (server.py) uses the two-step, human-in-the-loop entry points:
+        bundle_docx_only()  → called by POST /api/generate-docs  (Word files only)
+        finalize_html()     → called by POST /api/generate-html  (HTML + index + ZIP,
+                                                                 after the user approves)
+    CLI (run_agent.py) uses the one-shot entry point:
+        bundle_job_plans()  → .docx + .html + index.html + job_plans.zip in one go
+
+    All three call generate_job_plan_doc() once per job.
+
+Template:
+    templates/Maximo Job description Template v0.3.dotx is loaded as the style
+    base for every .docx. If it is missing, a blank Word document is used and a
+    warning is logged — output still works but loses the Damen styling.
+
+Document numbers:
+    Files are numbered <prefix>-001, -002, ... where the prefix defaults to
+    AMD-JP-<YYYYMMDD> (e.g. AMD-JP-20260529-001_Replace-Fuel-Filter.docx).
 """
 
 import os
@@ -29,6 +50,7 @@ from docx import Document
 from docx.shared import Pt, RGBColor, Cm
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 
+from agent.config import CONFIG
 from agent.step3_generate_jobplan import _set_cell_bg  # cell-shading helper
 
 logger = logging.getLogger(__name__)
@@ -71,6 +93,9 @@ def _template_bytes() -> Optional[bytes]:
                            _TEMPLATE_PATH)
             return None
         try:
+            # A .dotx (template) is a ZIP just like a .docx; the only difference
+            # is one content-type string. python-docx refuses to open a .dotx,
+            # so copy the ZIP in memory and swap that string.
             buf = io.BytesIO()
             with zipfile.ZipFile(_TEMPLATE_PATH, "r") as zin, \
                  zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zout:
@@ -127,6 +152,8 @@ def _spare_part_columns(spare_parts: list) -> list[tuple[str, str]]:
 
 
 def _safe_filename(text: str, maxlen: int = 50) -> str:
+    """Turn a job title into a filename-safe slug, e.g. 'Replace Oil (Main)' →
+    'Replace-Oil-Main'. Falls back to 'job' when nothing usable is left."""
     s = re.sub(r"[^A-Za-z0-9 _-]", "", text or "").strip()
     s = re.sub(r"\s+", "-", s)
     return (s[:maxlen] or "job").strip("-")
@@ -137,6 +164,11 @@ def _parse_interval(interval: str) -> tuple[str, str, str]:
 
     Handles dual-trigger intervals like "6 months or 500 running hours, whichever comes first"
     by extracting both the calendar part and the running-hours part independently.
+
+    The three values fill the Master PM "Interval" row of the Word template:
+        [value] [unit]  and/or  [running hours]  Running hours
+    e.g. "Every 250 running hours" → ("", "", "250"); "3 Month(s)" → ("3", "Month(s)", "").
+    Covered by tests/test_interval_parsing.py.
     """
     s   = (interval or "").strip()
     low = s.lower()
@@ -192,6 +224,7 @@ def _parse_duration(duration: str) -> tuple[str, str]:
 
 
 def _merge(row, start, end):
+    """Merge table cells start..end (inclusive) in one row; return the merged cell."""
     cell = row.cells[start]
     for i in range(start + 1, end + 1):
         cell = cell.merge(row.cells[i])
@@ -199,6 +232,7 @@ def _merge(row, start, end):
 
 
 def _put(cell, text, *, bold=False, align=None, color=None, size=10, bg=None):
+    """Replace a table cell's text with one Arial run, optionally styled and shaded."""
     cell.paragraphs[0].clear()
     run = cell.paragraphs[0].add_run("" if text is None else str(text))
     run.font.size = Pt(size)
@@ -213,6 +247,7 @@ def _put(cell, text, *, bold=False, align=None, color=None, size=10, bg=None):
 
 
 def _blue_heading(doc, text, size=12):
+    """Add a bold Damen-blue section heading (Procedure, Warning, Notes, ...)."""
     p = doc.add_paragraph()
     p.paragraph_format.space_before = Pt(8)
     p.paragraph_format.space_after = Pt(2)
@@ -225,6 +260,7 @@ def _blue_heading(doc, text, size=12):
 
 
 def _body(doc, text, size=10):
+    """Add a normal Arial body paragraph."""
     p = doc.add_paragraph(text)
     for r in p.runs:
         r.font.size = Pt(size)
@@ -253,7 +289,21 @@ def _kv_row(table, label, value, *, ncols):
 def generate_job_plan_doc(sec, output_path: str, vessel_name: str,
                           prepared_by: str, doc_number: str,
                           generate_html: bool = True) -> dict:
-    """Render one job plan .docx in the Damen template. Returns metadata."""
+    """Render one job plan .docx in the Damen template. Returns metadata.
+
+    `sec` is a PMSection (step 2). The document is built top-to-bottom in the
+    same order as the Damen template:
+        Jobplan table → Master PM table → References table →
+        procedure title → DAMEN General Warning → [LOTO, only if AMD_INCLUDE_LOTO] → [Warning] →
+        [Cautions] → [Notes] → Procedure (numbered) → [Figures] →
+        [Damen Recommendation] → [Damen Clarification] → [Special tools] →
+        [Spare parts table] → provenance footer.
+    Sections in [brackets] only appear when the job has content for them.
+
+    The returned metadata dict feeds the HTML index and is what server.py sends
+    back to the browser for the "Step 3" list. When generate_html is True the
+    matching Maximo .html file is written next to the .docx as well.
+    """
     title    = sec.title or sec.section_title or f"{sec.component_name} maintenance"
     proc_ttl = sec.procedure_title or sec.section_title or title
     dur_v, dur_u = _parse_duration(sec.estimated_duration)
@@ -333,8 +383,9 @@ def generate_job_plan_doc(sec, output_path: str, vessel_name: str,
     _blue_heading(doc, "DAMEN General Warning")
     _body(doc, GENERAL_WARNING)
 
-    # LOTO / Isolation notice — show before safety notes when isolation required
-    if getattr(sec, "requires_isolation", False):
+    # LOTO / Isolation notice — off by default: LOTO is covered by the Damen
+    # safety guidelines the General Warning refers to (AMD_INCLUDE_LOTO).
+    if CONFIG.include_loto and getattr(sec, "requires_isolation", False):
         iso_type = getattr(sec, "isolation_type", "") or "mechanical"
         _blue_heading(doc, "Isolation Required (LOTO)")
         _body(doc, f"This task requires {iso_type} isolation before work begins. "
@@ -495,6 +546,14 @@ def _confidence_badge_html(sec) -> str:
 
 
 def _longdesc_html(sec, steps, doc_number, title) -> str:
+    """Build the Maximo long-description HTML page for one job.
+
+    Mirrors the long-description part of the .docx (same section order), but
+    with inline styles only, because Maximo strips <style> blocks. The engineer
+    copies everything between the COPY FROM / COPY TO comments into Maximo.
+    Every piece of user/AI text goes through html.escape (`e`).
+    """
+    # Tiny helpers: `e` escapes text, `h3` / `p` emit styled heading/paragraph.
     e = _html.escape
     h3 = lambda t: f'  <h3 style="color:#2E74B5;margin:10px 0 2px;">{e(t)}</h3>'
     p  = lambda t: f'  <p style="font-size:13px;margin:2px 0;">{e(t)}</p>'
@@ -509,7 +568,7 @@ def _longdesc_html(sec, steps, doc_number, title) -> str:
         p(GENERAL_WARNING),
     ]
 
-    if getattr(sec, "requires_isolation", False):
+    if CONFIG.include_loto and getattr(sec, "requires_isolation", False):
         iso_type = getattr(sec, "isolation_type", "") or "mechanical"
         parts += [
             h3("Isolation Required (LOTO)"),
@@ -532,7 +591,10 @@ def _longdesc_html(sec, steps, doc_number, title) -> str:
     while len(step_types) < len(steps):
         step_types.append("PROCEDURE_STEP")
     _type_colors = {
-        "SAFETY_PREREQUISITE": ("#b3261e", "⚡ Isolation / LOTO"),
+        # Isolation steps from the OEM text stay in the procedure, but only get
+        # a LOTO label when AMD_INCLUDE_LOTO is on.
+        "SAFETY_PREREQUISITE": (("#b3261e", "⚡ Isolation / LOTO") if CONFIG.include_loto
+                                else (None, None)),
         "PREPARATORY":         ("#5c6bc0", "▶ Prepare"),
         "VERIFICATION":        ("#137333", "✓ Verify"),
         "PROCEDURE_STEP":      (None, None),
@@ -638,11 +700,16 @@ def _url_quote(name: str) -> str:
 
 
 def _build_index_html(plans, vessel_name, prepared_by, output_path) -> str:
+    """Write index.html — a table listing every job plan with links to its
+    .docx and .html — and return its absolute path. `plans` is the list of
+    metadata dicts returned by generate_job_plan_doc()."""
     def _pages_cell(p: dict) -> str:
+        """'p. 12-14' for the Pages column, or an em dash when unknown."""
         pg = _html.escape(str(p.get("source_pages", "")))
         return f"p.&nbsp;{pg}" if pg else "—"
 
     def _conf_cell(p: dict) -> str:
+        """Coloured High / Medium / Review badge for the Confidence column."""
         conf = float(p.get("confidence", 0.0) or 0.0)
         if conf <= 0.0:
             return '<span style="color:#888">—</span>'

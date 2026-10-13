@@ -1524,3 +1524,39 @@ def test_token_ceiling_leaves_room_for_reasoning():
     assert Config().max_completion_tokens >= 16384, (
         "a 24-job manual used 7.3k of an 8k ceiling; reasoning tokens count "
         "against it, so the old default truncated real extractions")
+
+
+# ── AMD feedback: LOTO is covered by the Damen safety guidelines ───────────────
+
+def _isolation_job():
+    return _section(component_tag="GEN-01", title="Check Belt Tensioner",
+                    procedure_title="Check Belt Tensioner",
+                    interval="Every 1000 running hours",
+                    tasks=["Ensure that the power supply is isolated.", "Check the tensioner."],
+                    step_types=["SAFETY_PREREQUISITE", "PROCEDURE_STEP"],
+                    requires_isolation=True, isolation_type="electrical")
+
+
+@pytest.mark.parametrize("include", [False, True])
+def test_loto_section_only_when_enabled(monkeypatch, tmp_path, include):
+    """AMD feedback: 'LOTO is already in the safety guidelines, does not have
+    to retrieve that.' The General Warning covers it, so it is off by default."""
+    from docx import Document
+    from agent import jobplans
+    monkeypatch.setattr(jobplans.CONFIG, "include_loto", include)
+    sec = _isolation_job()
+    out = tmp_path / "jp.docx"
+    meta = jobplans.generate_job_plan_doc(sec, str(out), "MV", "me", "AMD-1")
+    text = "\n".join(p.text for p in Document(str(out)).paragraphs)
+    html = open(meta["html_path"], encoding="utf-8").read()
+    assert ("Isolation Required (LOTO)" in text) is include
+    assert ("LOTO" in html) is include
+    # The General Warning and the OEM's own isolation step are always kept.
+    assert "DAMEN General Warning" in text
+    assert "Ensure that the power supply is isolated." in text
+
+
+def test_review_screen_hides_loto_tag_by_default(monkeypatch):
+    import server
+    monkeypatch.setattr(server.CONFIG, "include_loto", False)
+    assert server._section_to_job_summary(0, _isolation_job())["requires_isolation"] is False
