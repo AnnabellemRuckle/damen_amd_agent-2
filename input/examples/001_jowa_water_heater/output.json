@@ -1,0 +1,83 @@
+[
+  {
+    "component_tag": "WH-01",
+    "component_name": "Calorifier",
+    "supplier": "JOWA",
+    "section_title": "5.1 Inspection and cleaning procedure",
+    "title": "Examine-Clean Water Heater",
+    "procedure_title": "Examine-Clean Water Heater",
+    "interval": "4 Month(s)",
+    "labor": "OLM - CHIEF",
+    "criteria": "Sailing",
+    "estimated_duration": "4 hours",
+    "work_type": "PM",
+    "tasks": [
+      "Close all inlet/outlet valves.",
+      "Drain the tanks completely, open the drain and air inlet valves.",
+      "Remove the manhole covers.",
+      "Check for foreign objects in the tanks, use a flashlight and inspection mirror. Remove by washing down with high pressure water.",
+      "Check and clean the heating elements according to the heating elements manufactures “Maintenance and Cleaning” procedure as stated below.",
+      "a. Switch off the current to the unit, both to heating and control.",
+      "b. Switch off the water and empty the unit.\n!ATTENTION: Hot water may remain in the unit!",
+      "c. Disconnect the heating element.",
+      "d. Put the heating element in a bucket with a detergent / de-calcifier e.g. acetic acid.\nDo not get the electric-terminals wet.",
+      "e. Wait for the effect of the detergent / de-calcifier (from 30 min. to 4 hours depending on the quantity of calcium). To remove a thick layer of calcium / dirt we recommend a soft tool e.g. of wood.",
+      "f. Rinse the heating element with clean water. Do not get the electric-terminals wet.",
+      "g. Connect the heating element and the water and finally switch on the current.",
+      "Fill the tanks with 50ppm chlorinated water for 60minutes. Back wash with clean fresh water to remove remaining chlorine.",
+      "Close the drain valves, leave air inlet valves open.",
+      "Open “COLD WATER INLET” valve, fill the system with fresh water.",
+      "Close the air inlet valves when the water is in the same level.",
+      "Open “COLD WATER INLET” and “HOT WATER TO CONSUMERS” valves.",
+      "Set all valves according to Figure 1 & Table 1.",
+      "Start the system.",
+      "a. Turn on the main switch S01 at the side of the control cabinet.",
+      "b. If the alarm is activated at power-up; Press SH07 “Alarm/reset”.",
+      "c. Turn the switch S02 to “Start”. (it will return to position “1” at release.)",
+      "d. Select number of heating elements. After an element has been switched on, it will keep the temperature at the pre-set value.\nThis can be adjusted inside each heating element connection box.\nThe temperature range is 30° - 85° C. Underneath the adjustment knob on each heating element there is a black push button to reset the overheating protection."
+    ],
+    "step_types": [
+      "SAFETY_PREREQUISITE", "PREPARATORY", "PREPARATORY", "PROCEDURE_STEP", "PROCEDURE_STEP",
+      "SAFETY_PREREQUISITE", "SAFETY_PREREQUISITE", "PREPARATORY", "PROCEDURE_STEP", "PROCEDURE_STEP",
+      "PROCEDURE_STEP", "PROCEDURE_STEP",
+      "PROCEDURE_STEP", "PROCEDURE_STEP", "PROCEDURE_STEP", "PROCEDURE_STEP", "PROCEDURE_STEP",
+      "PROCEDURE_STEP", "VERIFICATION",
+      "VERIFICATION", "VERIFICATION", "VERIFICATION", "VERIFICATION"
+    ],
+    "requires_isolation": true,
+    "isolation_type": "electrical",
+    "phase_1_interval": "",
+    "interval_conjunction": "",
+    "safety_notes": "",
+    "cautions": "",
+    "notes": "",
+    "damen_recommendation": "",
+    "spare_parts": [],
+    "tools_required": "",
+    "tables": [
+      {
+        "caption": "Reference figure 1",
+        "headers": ["Valve no.", "Open", "Closed"],
+        "rows": [
+          ["V01", "", "CLOSED"],
+          ["V02", "OPEN", ""],
+          ["V03", "OPEN", ""],
+          ["V04", "", "CLOSED"],
+          ["V05", "OPEN", ""]
+        ],
+        "after_step": 11
+      }
+    ],
+    "figures": [
+      {"page": 10, "caption": "Instrument diagram", "after_step": 11}
+    ],
+    "raw_excerpt": "5.1 Inspection and cleaning procedure FREQUENCY – 2-3 TIMES PER YEAR 1. Close all inlet/outlet valves. 2. Drain the tanks completely, open the drain and air inlet valves.",
+    "source_pages": "22",
+    "confidence": 0.9,
+    "confidence_reason": "Numbered OEM procedure copied verbatim; referenced heating-element and start-up procedures and the valve settings copied in; 2-3 times per year → 4 Month(s).",
+    "field_source_quotes": {
+      "interval": "FREQUENCY – 2-3 TIMES PER YEAR",
+      "tasks": "1. Close all inlet/outlet valves."
+    }
+  }
+]

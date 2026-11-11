@@ -9,6 +9,7 @@ python-docx
 fpdf2
 pandas
 pymupdf          # image extraction + diagram embedding (graceful fallback if absent)
+pillow           # drawing grid overlays for the vision read (agent/drawings.py); also a pdfplumber dependency
 
 # Web server
 fastapi

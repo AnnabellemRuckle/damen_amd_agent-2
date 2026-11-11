@@ -51,6 +51,7 @@ from docx.shared import Pt, RGBColor, Cm
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 
 from agent.config import CONFIG
+from agent.step2_analyze_manuals import SUB_STEP_RE
 from agent.step3_generate_jobplan import _set_cell_bg  # cell-shading helper
 
 logger = logging.getLogger(__name__)
@@ -210,6 +211,138 @@ def _parse_interval(interval: str) -> tuple[str, str, str]:
 
     # Fallback: bare number with no unit
     return (num if m_num else ""), "", ""
+
+
+def _procedure_groups(sec, steps: list) -> tuple[list, list]:
+    """Lay out the procedure the way a Damen job plan does.
+
+    Returns (groups, tail). Each group is one numbered main step:
+        {"n", "text", "stype", "subs": [(letter, text, stype)], "after": [(kind, obj)]}
+    "subs" are the "a. …" sub-steps under it; "after" are the tables and
+    drawings placed right after it ("Set all valves according to Figure 1 &
+    Table 1" is followed by those). Items with no valid step go in `tail`,
+    shown at the end of the procedure.
+
+    Within one step a settings table comes first, then the drawing, then the
+    drawing's item list — the order of a Damen job plan (valve settings,
+    instrument diagram, description per valve/item).
+    """
+    types = list(getattr(sec, "step_types", []) or [])
+    types += ["PROCEDURE_STEP"] * (len(steps) - len(types))
+    groups: list[dict] = []
+    for text, stype in zip(steps, types):
+        m = SUB_STEP_RE.match(text)
+        if m and groups:
+            groups[-1]["subs"].append((m.group(1), text[m.end():].strip(), stype))
+        else:
+            groups.append({"n": len(groups) + 1, "text": text.lstrip("- ").strip(),
+                           "stype": stype, "subs": [], "after": []})
+
+    tables = [t for t in (getattr(sec, "tables", []) or []) if t.get("rows")]
+    drawings = [f for f in (getattr(sec, "figure_b64", []) or []) if "caption" in f]
+    tail: list = []
+    by_step: dict[int, dict] = {}
+    for t in tables:
+        by_step.setdefault(t.get("after_step") or 0, {"t": [], "f": []})["t"].append(t)
+    for f in drawings:
+        by_step.setdefault(f.get("after_step") or 0, {"t": [], "f": []})["f"].append(f)
+    for step_no, items in sorted(by_step.items()):
+        ts, fs = items["t"], items["f"]
+        ordered = ([("table", t) for t in ts[:1]] + [("figure", f) for f in fs]
+                   + [("table", t) for t in ts[1:]])
+        if 1 <= step_no <= len(groups):
+            groups[step_no - 1]["after"].extend(ordered)
+        else:
+            tail.extend(ordered)
+    return groups, tail
+
+
+def _caption_par(doc, text: str) -> None:
+    """Word-style caption under a table or figure ("Table 1 Valve settings")."""
+    cap = doc.add_paragraph(text)
+    cap.paragraph_format.space_after = Pt(8)
+    for r in cap.runs:
+        r.font.size = Pt(8)
+        r.font.italic = True
+        r.font.color.rgb = RGBColor(0x44, 0x54, 0x6A)
+
+
+def _fit_table(table, cells: list, total_cm: float = 16.0) -> None:
+    """Column widths by content (a "Description" column gets the room, short
+    codes stay narrow) and the table kept on one page with its caption."""
+    from docx.oxml import OxmlElement
+    width = len(table.columns)
+    longest = [max([len(str(r[c])) for r in cells if c < len(r)] + [3]) for c in range(width)]
+    weights = [min(max(n, 4), 40) for n in longest]
+    total = sum(weights) or 1
+    table.autofit = False
+    for c, col in enumerate(table.columns):
+        w = Cm(total_cm * weights[c] / total)
+        col.width = w
+        for cell in col.cells:
+            cell.width = w
+    for row in table.rows:
+        tr_pr = row._tr.get_or_add_trPr()
+        cant = OxmlElement("w:cantSplit")
+        tr_pr.append(cant)
+        for cell in row.cells:
+            for p in cell.paragraphs:
+                p.paragraph_format.keep_with_next = True
+
+
+def _docx_attachment(doc, kind: str, obj: dict, counters: dict) -> None:
+    """Insert one table (as a real, editable Word table) or drawing + caption."""
+    counters[kind] += 1
+    num = counters[kind]
+    caption = obj.get("caption", "")
+    if kind == "table":
+        headers, rows = obj.get("headers") or [], obj.get("rows") or []
+        width = max([len(headers)] + [len(r) for r in rows])
+        t = doc.add_table(rows=0, cols=width)
+        t.style = "Table Grid"
+        if headers:
+            hr = t.add_row()
+            for c, h in enumerate(headers):
+                _put(hr.cells[c], h, bold=True)
+        for row in rows:
+            rr = t.add_row()
+            for c, val in enumerate(row):
+                _put(rr.cells[c], val)
+        _fit_table(t, [headers] + rows if headers else rows)
+        _caption_par(doc, f"Table {num} {caption}".strip())
+        return
+    try:
+        img = base64.b64decode(obj.get("b64", ""))
+        doc.add_picture(io.BytesIO(img), width=Cm(13))
+        _caption_par(doc, f"Figure {num} {caption}".strip())
+    except Exception as fig_e:
+        logger.debug("Could not embed figure %d in docx: %s", num, fig_e)
+
+
+def _html_attachment(kind: str, obj: dict, counters: dict) -> str:
+    """One table (real HTML table, copyable/translatable) or drawing + caption.
+
+    Inline styles only — Maximo strips <style> blocks.
+    """
+    e = _html.escape
+    counters[kind] += 1
+    num = counters[kind]
+    caption_style = 'style="font-size:11px;font-style:italic;color:#44546A;margin:3px 0 10px;"'
+    if kind == "table":
+        cell = 'style="border:1px solid #999;padding:3px 7px;font-size:12px;text-align:left;"'
+        head = "".join(f"<th {cell}>{e(h)}</th>" for h in obj.get("headers") or [])
+        body = "".join("<tr>" + "".join(f"<td {cell}>{e(v)}</td>" for v in row) + "</tr>"
+                       for row in obj.get("rows") or [])
+        caption = f"Table {num} {obj.get('caption', '')}".strip()
+        return (f'  <table style="border-collapse:collapse;margin:8px 0 0;">'
+                + (f"<tr>{head}</tr>" if head else "") + body + "</table>"
+                + f"\n  <p {caption_style}>{e(caption)}</p>")
+    mime = "image/png" if obj.get("ext") == "png" else "image/jpeg"
+    caption = f"Figure {num} {obj.get('caption', '')}".strip()
+    return (f'  <figure style="margin:8px 0;">'
+            f'<img src="data:{mime};base64,{obj.get("b64", "")}" '
+            f'style="max-width:100%;border:1px solid #ddd;" alt="Figure {num}"/>'
+            f'<figcaption {caption_style}>{e(caption)}</figcaption></figure>')
 
 
 def _parse_duration(duration: str) -> tuple[str, str]:
@@ -406,25 +539,37 @@ def generate_job_plan_doc(sec, output_path: str, vessel_name: str,
         _blue_heading(doc, "Notes")
         _body(doc, sec.notes)
 
-    # Procedure — always present
+    # Procedure — always present. Numbered main steps, lettered sub-steps, and
+    # the tables / drawings each step refers to placed straight after it.
     steps = [t for t in sec.tasks if t.strip()]
     _blue_heading(doc, "Procedure")
-    _avail_styles = {s.name for s in doc.styles}
-    _list_style = "List Number" if "List Number" in _avail_styles else None
-    for n, step in enumerate(steps, start=1):
-        text = step.lstrip("- ").strip()
-        if _list_style:
-            p = doc.add_paragraph(text, style=_list_style)
-        else:
-            p = doc.add_paragraph(f"{n}. {text}")
+    groups, tail = _procedure_groups(sec, steps)
+    counters = {"table": 0, "figure": 0}
+
+    def _step_par(label: str, text: str, indent_cm: float) -> None:
+        p = doc.add_paragraph(f"{label} {text}")
+        p.paragraph_format.left_indent = Cm(indent_cm)
+        p.paragraph_format.first_line_indent = Cm(-0.6)
+        p.paragraph_format.space_after = Pt(2)
         for r in p.runs:
             r.font.size = Pt(10)
 
-    # Figures — embed diagrams extracted from source pages of the supplier manual
-    figures = getattr(sec, "figure_b64", []) or []
+    for g in groups:
+        _step_par(f"{g['n']}.", g["text"], 0.6)
+        for letter, text, _ in g["subs"]:
+            _step_par(f"{letter}.", text, 1.4)
+        for kind, obj in g["after"]:
+            _docx_attachment(doc, kind, obj, counters)
+    for kind, obj in tail:
+        _docx_attachment(doc, kind, obj, counters)
+
+    # Other pictures found on the job's source pages (not referenced by a step)
+    figures = [f for f in (getattr(sec, "figure_b64", []) or []) if "caption" not in f]
     if figures:
         _blue_heading(doc, "Figures from Manual")
-        for fig_i, fig in enumerate(figures, 1):
+        for fig in figures:
+            counters["figure"] += 1
+            fig_i = counters["figure"]
             try:
                 img_bytes = base64.b64decode(fig.get("b64", ""))
                 doc.add_picture(io.BytesIO(img_bytes), width=Cm(14))
@@ -560,10 +705,13 @@ def _longdesc_html(sec, steps, doc_number, title) -> str:
 
     proc_title = getattr(sec, "procedure_title", "") or title
 
+    # A step's own warning / explanation lines ("\n" in the text) stay on
+    # separate lines, as in the Word document.
+    step_text = lambda t: e(t).replace("\n", "<br>")
+
     parts = [
         '<div style="font-family:Arial,sans-serif;color:#222;max-width:820px;">',
         f'  <h3 style="color:#2E74B5;margin:0 0 6px;">{e(proc_title)}</h3>',
-        _confidence_badge_html(sec),
         h3("DAMEN General Warning"),
         p(GENERAL_WARNING),
     ]
@@ -590,31 +738,44 @@ def _longdesc_html(sec, steps, doc_number, title) -> str:
     # Pad to match steps length
     while len(step_types) < len(steps):
         step_types.append("PROCEDURE_STEP")
+    # No step labels in the text that is pasted into Maximo — the Damen job
+    # plan is the plain OEM procedure. Isolation steps only get a LOTO label
+    # when AMD_INCLUDE_LOTO is on.
     _type_colors = {
-        # Isolation steps from the OEM text stay in the procedure, but only get
-        # a LOTO label when AMD_INCLUDE_LOTO is on.
         "SAFETY_PREREQUISITE": (("#b3261e", "⚡ Isolation / LOTO") if CONFIG.include_loto
                                 else (None, None)),
-        "PREPARATORY":         ("#5c6bc0", "▶ Prepare"),
-        "VERIFICATION":        ("#137333", "✓ Verify"),
-        "PROCEDURE_STEP":      (None, None),
     }
-    step_items = []
-    for step, stype in zip(steps, step_types):
+    def badge(stype: str) -> str:
         colour, label = _type_colors.get(stype, (None, None))
-        badge = (
-            f'<span style="font-size:10px;font-weight:bold;color:{colour};'
-            f'margin-right:5px;white-space:nowrap;">[{label}]</span>'
-            if colour else ""
-        )
-        step_items.append(
-            f'    <li style="margin:3px 0;">{badge}{e(step.lstrip("- ").strip())}</li>'
-        )
-    steps_html = "\n".join(step_items)
-    parts += [
-        h3("Procedure"),
-        f'  <ol style="font-size:13px;padding-left:22px;margin:2px 0;">\n{steps_html}\n  </ol>',
-    ]
+        return (f'<span style="font-size:10px;font-weight:bold;color:{colour};'
+                f'margin-right:5px;white-space:nowrap;">[{label}]</span>' if colour else "")
+
+    # Numbered main steps with lettered sub-steps; the list is closed and
+    # reopened (start=N) around the tables / drawings placed after a step.
+    groups, tail = _procedure_groups(sec, steps)
+    counters = {"table": 0, "figure": 0}
+    ol_open = '  <ol start="{n}" style="font-size:13px;padding-left:22px;margin:2px 0;">'
+    proc = [h3("Procedure")]
+    is_open = False
+    for g in groups:
+        if not is_open:
+            proc.append(ol_open.format(n=g["n"]))
+            is_open = True
+        subs = ""
+        if g["subs"]:
+            subs = ('\n      <ol type="a" style="padding-left:20px;margin:2px 0;">'
+                    + "".join(f'\n        <li style="margin:2px 0;">{badge(st)}{step_text(t)}</li>'
+                              for _, t, st in g["subs"])
+                    + "\n      </ol>")
+        proc.append(f'    <li style="margin:3px 0;">{badge(g["stype"])}{step_text(g["text"])}{subs}</li>')
+        if g["after"]:
+            proc.append("  </ol>")
+            is_open = False
+            proc += [_html_attachment(kind, obj, counters) for kind, obj in g["after"]]
+    if is_open:
+        proc.append("  </ol>")
+    proc += [_html_attachment(kind, obj, counters) for kind, obj in tail]
+    parts += proc
 
     if getattr(sec, "damen_recommendation", ""):
         parts += [h3("Damen Recommendation"), p(sec.damen_recommendation)]
@@ -622,12 +783,12 @@ def _longdesc_html(sec, steps, doc_number, title) -> str:
     if getattr(sec, "damen_clarification", ""):
         parts += [h3("Damen Clarification"), p(sec.damen_clarification)]
 
-    # Figures — embedded diagrams from source pages of the supplier manual
-    figures = getattr(sec, "figure_b64", []) or []
+    # Other pictures found on the job's source pages (not referenced by a step)
+    figures = [f for f in (getattr(sec, "figure_b64", []) or []) if "caption" not in f]
     if figures:
         parts.append(h3("Figures from Manual"))
         src_pg = getattr(sec, "source_pages", "") or ""
-        for fig_i, fig in enumerate(figures, 1):
+        for fig_i, fig in enumerate(figures, counters["figure"] + 1):
             b64 = fig.get("b64", "")
             ext = fig.get("ext", "jpeg")
             mime = "image/png" if ext == "png" else "image/jpeg"
@@ -686,6 +847,7 @@ def _longdesc_html(sec, steps, doc_number, title) -> str:
     return (f"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
 <title>{e(doc_number)} — {e(title)}</title></head>
 <body style="margin:1.5rem;">
+{_confidence_badge_html(sec)}
 <!-- ▼▼▼  COPY FROM HERE INTO THE MAXIMO LONG-DESCRIPTION FIELD  ▼▼▼ -->
 {inner}
 <!-- ▲▲▲  COPY TO HERE  ▲▲▲ -->

@@ -104,10 +104,11 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from agent.step2_analyze_manuals import (
     extract_pm_sections_auto, PMSection, USAGE, set_cost_budget, CostLimitExceeded,
-    ExtractionCancelled, _system_prompt_tokens, _find_tesseract,
+    ExtractionCancelled, _system_prompt_tokens, _find_tesseract, steps_from_text,
 )
 from agent.config               import CONFIG
 from agent.jobplans              import bundle_docx_only, finalize_html
+from agent.combine               import combine_sections, interval_options
 from agent.feedback_patch        import get_patch_store
 
 def _resolve_log_dir() -> str:
@@ -431,6 +432,24 @@ class ApproveJobsBody(BaseModel):
     approved_indices: list[int]
     edits: dict = {}          # {str(original_index): {title, interval, labor, criteria, steps}}
     manual_jobs: list[dict] = []  # jobs added manually by the engineer in the UI
+    combined_jobs: list["CombinedJob"] = []  # "Combine jobs" groups from the review screen
+
+class CombinedJob(BaseModel):
+    """One group from the review screen's "Combine jobs": the extracted jobs
+    to merge into a single Maximo job plan (see agent/combine.py)."""
+    indices: list[int]
+    title: str = ""            # engineer-confirmed title; blank = suggested one
+    procedure_title: str = ""
+    interval: str = ""         # engineer's pick when the jobs differ; blank = first job's
+    steps: str = ""            # engineer-edited merged steps, one per line; blank = as merged
+
+class CombinePreviewBody(BaseModel):
+    """Body of POST /api/combine-preview."""
+    session: str
+    indices: list[int]
+    edits: dict = {}           # the review screen's unsaved-to-server edits
+
+ApproveJobsBody.model_rebuild()
 
 class FinalizeBody(BaseModel):
     """Body of POST /api/generate-html: just the session id."""
@@ -534,8 +553,8 @@ def _low_confidence_fields(sec: PMSection) -> list[str]:
     # An interval outside the Maximo value list (e.g. a manual that says
     # "every 3000 hours") is kept rather than mangled, but Maximo will not
     # accept it as-is, so the engineer has to map it before import.
-    from agent.step2_analyze_manuals import _CANONICAL_INTERVALS
-    if sec.interval and sec.interval not in _CANONICAL_INTERVALS             and "interval" not in flags:
+    from agent.step2_analyze_manuals import is_maximo_interval
+    if sec.interval and not is_maximo_interval(sec.interval) and "interval" not in flags:
         flags.append("interval_not_maximo")
     return flags
 
@@ -591,6 +610,13 @@ def _section_to_job_summary(i: int, sec: PMSection) -> dict:
         "phase_1_interval":  getattr(sec, "phase_1_interval", "") or "",
         "interval_conjunction": getattr(sec, "interval_conjunction", "") or "",
         "source_language":   getattr(sec, "source_language", "") or "",
+        # Tables / drawings the procedure refers to (shown under ▾ Details).
+        "tables":            list(getattr(sec, "tables", []) or []),
+        "drawings":          [{"page": f.get("page"), "caption": f.get("caption", ""),
+                               "after_step": f.get("after_step", 0)}
+                              for f in (getattr(sec, "figure_b64", []) or []) if "caption" in f],
+        # Titles of the jobs merged into this one ("Combine jobs"); [] otherwise.
+        "combined_from":     list(getattr(sec, "combined_from", []) or []),
     }
 
 
@@ -598,9 +624,21 @@ def _section_to_job_summary(i: int, sec: PMSection) -> dict:
 
 @app.get("/", response_class=HTMLResponse)
 def index():
-    """Serve the single-page web UI."""
+    """Serve the single-page web UI.
+
+    app.js / app.css links get a ?v=<last-modified> stamp so a browser never
+    pairs a new index.html with stale cached copies of them after an update
+    (which showed half-built UI until the user hard-refreshed).
+    """
     with open(os.path.join(WEB_DIR, "index.html"), encoding="utf-8") as f:
-        return f.read()
+        html = f.read()
+    for name in ("app.js", "app.css"):
+        try:
+            stamp = int(os.path.getmtime(os.path.join(WEB_DIR, name)))
+        except OSError:
+            continue
+        html = html.replace(f'"/web/{name}"', f'"/web/{name}?v={stamp}"')
+    return html
 
 
 @app.post("/api/extract")
@@ -889,6 +927,101 @@ async def cancel_extraction(sid: str):
     return JSONResponse({"ok": True, "status": "cancelling"})
 
 
+def _apply_edit(sec: PMSection, edit: dict) -> None:
+    """Apply one job's review-screen edits (from web/app.js EDITS) to `sec`."""
+    if edit.get("title"):
+        new_title = edit["title"].strip()
+        sec.title = new_title
+        # Keep procedure_title in sync so the HTML heading reflects the edit.
+        if not edit.get("procedure_title"):
+            sec.procedure_title = new_title
+    if edit.get("procedure_title"):
+        sec.procedure_title = edit["procedure_title"].strip()
+    if edit.get("interval") is not None and edit["interval"].strip():
+        sec.interval = edit["interval"].strip()
+    if edit.get("labor") is not None:
+        sec.labor = edit["labor"].strip()
+    if edit.get("criteria") is not None:
+        sec.criteria = edit["criteria"].strip()
+    if "steps" in edit:
+        new_tasks = steps_from_text(edit["steps"])
+        # step_types run parallel to tasks; letting them fall out of step
+        # mislabels every later step in the Maximo HTML.
+        if new_tasks != sec.tasks:
+            old_types = list(getattr(sec, "step_types", []) or [])
+            sec.step_types = [
+                old_types[k] if k < len(old_types) else "PROCEDURE_STEP"
+                for k in range(len(new_tasks))
+            ]
+        sec.tasks = new_tasks
+    # Free-text fields the engineer can now correct in the review UI. Empty
+    # is a legitimate value ("the manual does not state a duration"), so
+    # these are applied whenever the key is present, not when it is truthy.
+    for field in ("safety_notes", "cautions", "notes", "tools_required",
+                  "estimated_duration"):
+        if edit.get(field) is not None:
+            setattr(sec, field, str(edit[field]).strip())
+    if edit.get("work_type"):
+        wt = str(edit["work_type"]).strip().upper()
+        if wt in ("PM", "IN", "CERT"):
+            sec.work_type = wt
+    if isinstance(edit.get("spare_parts"), list):
+        sec.spare_parts = [
+            {"description": str(p.get("description", "")).strip(),
+             "quantity": str(p.get("quantity", "")).strip()}
+            for p in edit["spare_parts"]
+            if isinstance(p, dict) and str(p.get("description", "")).strip()
+        ]
+    if edit.get("user_images"):
+        existing = list(getattr(sec, "figure_b64", None) or [])
+        for img in edit["user_images"]:
+            if img.get("b64") and img.get("ext"):
+                existing.append({"b64": img["b64"], "ext": img["ext"]})
+        sec.figure_b64 = existing
+
+
+def _edited_copy(all_sections: list, i: int, edits: dict) -> PMSection:
+    """A copy of job `i` with the reviewer's edits applied.
+
+    Deep copy so edits to mutable fields (spare_parts, tasks, figure_b64)
+    never bleed back into the session's original sections list.
+    """
+    sec = copy.deepcopy(all_sections[i])
+    _apply_edit(sec, edits.get(str(i), {}))
+    return sec
+
+
+def _combine_members(all_sections: list, indices: list[int], edits: dict) -> list:
+    """Edited copies of the jobs in one combine group, in review-list order."""
+    valid = sorted({i for i in indices if 0 <= i < len(all_sections)})
+    return [_edited_copy(all_sections, i, edits) for i in valid]
+
+
+@app.post("/api/combine-preview")
+async def combine_preview(body: CombinePreviewBody):
+    """Review screen "Combine jobs": show what the engineer's chosen jobs look
+    like as one job — suggested title, merged steps, and the intervals to
+    choose from when they differ. The choice of jobs is the engineer's; this
+    does not judge it.
+
+    Nothing is stored — the browser keeps the group and sends it with
+    /api/generate-docs, where the same combine_sections() builds the real job.
+    """
+    sess = SESSIONS.get(body.session)
+    if not sess:
+        raise HTTPException(404, "Session not found or expired.")
+    members = _combine_members(sess["sections"], body.indices, body.edits)
+    if len(members) < 2:
+        raise HTTPException(400, "Select at least two jobs to combine.")
+    merged = combine_sections(members)
+    preview = _section_to_job_summary(-1, merged)
+    preview["procedure_title"] = merged.procedure_title
+    return JSONResponse({
+        "preview": preview,
+        "intervals": interval_options(members),
+    })
+
+
 @app.post("/api/generate-docs")
 async def generate_docs(body: ApproveJobsBody):
     """Step 2: generate Word .docx for the user-approved jobs only.
@@ -903,70 +1036,39 @@ async def generate_docs(body: ApproveJobsBody):
         raise HTTPException(404, "Session not found or expired.")
 
     all_sections = sess["sections"]
-    approved = []
+    # (position in the review list, job) — combined jobs are slotted in where
+    # their first member was, so document numbering follows the review order.
+    ordered: list[tuple[int, PMSection]] = []
+
+    # Members of a combined job are only generated as part of that job, even
+    # if the browser also sent them as individually approved.
+    combined_members = {i for g in body.combined_jobs for i in g.indices}
     for i in body.approved_indices:
-        if not (0 <= i < len(all_sections)):
+        if not (0 <= i < len(all_sections)) or i in combined_members:
             continue
-        # Deep copy so edits to mutable fields (spare_parts, tasks, figure_b64)
-        # never bleed back into the session's original sections list.
-        sec = copy.deepcopy(all_sections[i])
+        sec = _edited_copy(all_sections, i, body.edits)
         # Remember the source job index for the "fix this job" round trip.
         setattr(sec, "_source_job_index", i)
-        edit = body.edits.get(str(i), {})
-        if edit.get("title"):
-            new_title = edit["title"].strip()
-            sec.title = new_title
-            # Keep procedure_title in sync so the HTML heading reflects the edit.
-            if not edit.get("procedure_title"):
-                sec.procedure_title = new_title
-        if edit.get("procedure_title"):
-            sec.procedure_title = edit["procedure_title"].strip()
-        if edit.get("interval") is not None and edit["interval"].strip():
-            sec.interval = edit["interval"].strip()
-        if edit.get("labor") is not None:
-            sec.labor = edit["labor"].strip()
-        if edit.get("criteria") is not None:
-            sec.criteria = edit["criteria"].strip()
-        if "steps" in edit:
-            new_tasks = [s.strip() for s in edit["steps"].split("\n") if s.strip()]
-            # step_types run parallel to tasks; letting them fall out of step
-            # mislabels every later step in the Maximo HTML.
-            if new_tasks != sec.tasks:
-                old_types = list(getattr(sec, "step_types", []) or [])
-                sec.step_types = [
-                    old_types[k] if k < len(old_types) else "PROCEDURE_STEP"
-                    for k in range(len(new_tasks))
-                ]
-            sec.tasks = new_tasks
-        # Free-text fields the engineer can now correct in the review UI. Empty
-        # is a legitimate value ("the manual does not state a duration"), so
-        # these are applied whenever the key is present, not when it is truthy.
-        for field in ("safety_notes", "cautions", "notes", "tools_required",
-                      "estimated_duration"):
-            if edit.get(field) is not None:
-                setattr(sec, field, str(edit[field]).strip())
-        if edit.get("work_type"):
-            wt = str(edit["work_type"]).strip().upper()
-            if wt in ("PM", "IN", "CERT"):
-                sec.work_type = wt
-        if isinstance(edit.get("spare_parts"), list):
-            sec.spare_parts = [
-                {"description": str(p.get("description", "")).strip(),
-                 "quantity": str(p.get("quantity", "")).strip()}
-                for p in edit["spare_parts"]
-                if isinstance(p, dict) and str(p.get("description", "")).strip()
-            ]
-        if edit.get("user_images"):
-            existing = list(getattr(sec, "figure_b64", None) or [])
-            for img in edit["user_images"]:
-                if img.get("b64") and img.get("ext"):
-                    existing.append({"b64": img["b64"], "ext": img["ext"]})
-            sec.figure_b64 = existing
-        approved.append(sec)
+        ordered.append((i, sec))
+
+    for group in body.combined_jobs:
+        members = _combine_members(all_sections, group.indices, body.edits)
+        if len(members) < 2:
+            continue
+        sec = combine_sections(members, title=group.title,
+                               procedure_title=group.procedure_title,
+                               interval=group.interval)
+        if group.steps.strip():
+            _apply_edit(sec, {"steps": group.steps})
+        # -1: a combined job has no single extracted job to jump back to.
+        setattr(sec, "_source_job_index", -1)
+        ordered.append((min(group.indices), sec))
+
+    approved = [sec for _, sec in sorted(ordered, key=lambda t: t[0])]
 
     # Append manually-added jobs
     for mj in body.manual_jobs:
-        steps = [s.strip() for s in mj.get("steps", "").split("\n") if s.strip()]
+        steps = steps_from_text(mj.get("steps", ""))
         if not steps:
             continue
         sec = PMSection(

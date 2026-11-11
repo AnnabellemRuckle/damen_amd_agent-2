@@ -46,6 +46,7 @@ function saveSessionState(){
     edits: EDITS,
     docs: DOCS_META,
     manualJobs: MANUAL_JOBS,        // jobs the engineer typed in by hand
+    combined: COMBINED,             // "Combine jobs" groups
     approved: APPROVED_INDICES,     // which extracted jobs were ticked
     extractData: _lastExtractData,
     saved_at: Date.now()
@@ -109,6 +110,7 @@ function restoreSession(){
   EDITS = state.edits || {};
   DOCS_META = state.docs || [];
   APPROVED_INDICES = state.approved || [];
+  COMBINED = state.combined || [];
   _lastExtractData = state.extractData;
   renderCostPill(_lastExtractData?.telemetry, _lastExtractData?.mode);
   if(state.phase >= 3 && DOCS_META.length){
@@ -583,7 +585,7 @@ async function doExtract(){
     const {session}=await r.json();
     SID=session;
     const data=await pollExtractStatus(session);
-    EXTRACTED_JOBS=data.jobs; EDITS={}; _lastExtractData=data;
+    EXTRACTED_JOBS=data.jobs; EDITS={}; COMBINED=[]; _lastExtractData=data;
     renderCostPill(data.telemetry, data.mode);
     await completeLoading();
     setPhase(2); renderReviewJobs(data);
@@ -611,6 +613,15 @@ async function doExtract(){
 ══════════════════════════════════════════════════════════ */
 let _jobFilter='all', _jobSort='default', _jobGroup=false, _jobSearch='';
 let MANUAL_JOBS=[], APPROVED_INDICES=[];
+/* "Combine jobs": groups of extracted jobs the engineer merged into one job
+   plan — [{indices, title, procedure_title, interval, steps, preview}].
+   `steps` is only set when the engineer edited the merged steps; `preview` is
+   the server's merged job (from /api/combine-preview) used to draw the card. */
+let COMBINED=[];
+let _combineOpen=false;               // the Combine jobs dropdown panel is open
+const _combineSel=new Set();          // extracted-job indices ticked in the panel
+let _combineDraft=null;               // {indices, gi, preview, intervals} being finalised
+let _combineFilter='';                // the panel's own job filter
 
 function detectDuplicates(jobs){
   const seen={}, dups=new Set();
@@ -626,6 +637,8 @@ function renderReviewJobs(data){
   const jobs=data.jobs;
   _jobFilter='all'; _jobSort='default'; _jobGroup=false; _jobSearch='';
   MANUAL_JOBS=[];
+  // COMBINED itself survives re-renders; only the panel's working state resets.
+  _combineOpen=false; _combineSel.clear(); _combineDraft=null; _combineFilter='';
 
   const mode=data.mode==='live'
     ? '<span class="modepill live"><span class="live-dot"></span>Live AI</span>'
@@ -713,6 +726,15 @@ function renderReviewJobs(data){
           </label>
         </div>
       </div>
+      <div class="combine-panel" id="combinePanel">
+        <button class="combine-toggle" onclick="toggleCombinePanel()">
+          🔗 <b>Combine jobs</b>
+          <span class="cmb-sub">— merge the jobs you choose into one job plan</span>
+          <span class="cmb-count" id="cmbCount"></span>
+          <span class="cmb-chev">▾</span>
+        </button>
+        <div class="cmb-body" id="cmbBody" style="display:none"></div>
+      </div>
 
       <div style="padding:8px 16px 4px">
         <div id="jobCards"></div>
@@ -785,6 +807,7 @@ function renderReviewJobs(data){
     </div>`;
 
   filterJobs('all');
+  renderCombinePanel();
 }
 
 function filterJobs(filter){
@@ -799,7 +822,10 @@ function filterJobs(filter){
   });
 
   const dupes=detectDuplicates(EXTRACTED_JOBS);
-  let visible=[...EXTRACTED_JOBS.entries()].map(([i,j])=>({...j,_origIdx:i}));
+  // Jobs merged into a combined job are shown only as part of it.
+  const inCombo=new Set(COMBINED.flatMap(g=>g.indices));
+  let visible=[...EXTRACTED_JOBS.entries()].map(([i,j])=>({...j,_origIdx:i}))
+    .filter(j=>!inCombo.has(j._origIdx));
 
   // Filter
   if(_jobFilter==='verify') visible=visible.filter(j=>(j.low_confidence||[]).length>0);
@@ -825,6 +851,23 @@ function filterJobs(filter){
   else if(_jobSort==='confidence')
     visible.sort((a,b)=>(Number(a.confidence)||0)-(Number(b.confidence)||0));
 
+  // Combined jobs join the list as pseudo-rows. They have no verify/warning/
+  // parts flags of their own, so the quick filters other than "All" skip them.
+  if(_jobFilter==='all'){
+    COMBINED.forEach((g,gi)=>{
+      const p=g.preview||{};
+      const hay=[g.title, p.tag, p.component, p.interval, g.steps||(p.tasks||[]).join(' '),
+                 (p.combined_from||[]).join(' ')].join(' ').toLowerCase();
+      if(_jobSearch && !hay.includes(_jobSearch)) return;
+      visible.push({_combo:gi, _origIdx:Math.min(...g.indices),
+                    tag:p.tag, component:p.component, interval:p.interval,
+                    n_steps:(p.tasks||[]).length, confidence:p.confidence});
+    });
+  }
+  // Default order is review-list order: a combined job sits where its first job was.
+  if(_jobSort==='default') visible.sort((a,b)=>a._origIdx-b._origIdx);
+  const card=j=>j._combo!==undefined ? combinedJobCard(j._combo) : jobApprovalCard(j,j._origIdx,dupes);
+
   const container=$('#jobCards');
   if(!container) return;
 
@@ -841,7 +884,7 @@ function filterJobs(filter){
           <span class="cg-chev">▾</span>
         </div>
         <div class="comp-group-cards">
-          ${g.jobs.map(j=>jobApprovalCard(j,j._origIdx,dupes)).join('')}
+          ${g.jobs.map(card).join('')}
         </div>
       </div>`).join('');
   } else {
@@ -852,7 +895,7 @@ function filterJobs(filter){
         <button class="btn ghost sm" style="width:auto" onclick="filterJobs('all')">Clear filter</button>
       </div>`;
     } else {
-      container.innerHTML=visible.map(j=>jobApprovalCard(j,j._origIdx,dupes)).join('');
+      container.innerHTML=visible.map(card).join('');
     }
   }
 
@@ -951,7 +994,7 @@ function manualJobCard(mj,mi){
         <div class="jmeta">
           <span class="pill">${esc(mj.interval)}</span>
           <span class="pill">${esc(mj.labor)}</span>
-          <span class="pill ok">${mj.steps.split('\n').filter(s=>s.trim()).length} steps</span>
+          <span class="pill ok">${countSteps(mj.steps)} steps</span>
           <span class="pill" style="background:#f0e8ff;color:#5b3a8a;border-color:#e0cffc">✦ Manual</span>
           ${(mj.user_images||[]).length>0?`<span class="pill">🖼 ${mj.user_images.length} image${mj.user_images.length!==1?'s':''}</span>`:''}
         </div>
@@ -1008,6 +1051,9 @@ function jobApprovalCard(j,i,dupes){
   if(j.has_warning)    flags.push('<span class="pill warn">⚠ Warning</span>');
   if(j.has_cautions)   flags.push('<span class="pill warn">⚡ Cautions</span>');
   if(j.has_spare_parts)flags.push('<span class="pill ok">🔩 Spare parts</span>');
+  const nTables=(j.tables||[]).length, nDrawings=(j.drawings||[]).length;
+  if(nTables)   flags.push(`<span class="pill" title="Tables placed in the job plan after the step that refers to them">▦ ${nTables} table${nTables!==1?'s':''}</span>`);
+  if(nDrawings) flags.push(`<span class="pill" title="Drawings from the manual placed in the job plan">🖼 ${nDrawings} drawing${nDrawings!==1?'s':''}</span>`);
   if(j.grounding_verified===false) flags.push('<span class="pill dup" title="Extracted values could not be traced back to a verbatim quote in the source manual — review carefully">⚠ Unverified</span>');
   if((j.judge_flags||[]).length>=2) flags.push(`<span class="pill dup" title="Quality review flagged: ${esc((j.judge_flags||[]).join(', '))}">⚠ Review</span>`);
   if(j.requires_isolation) flags.push(`<span class="pill dup" title="This job requires physical energy isolation (LOTO) before work can begin. Isolation type: ${esc(j.isolation_type||'mechanical')}">⚡ LOTO</span>`);
@@ -1089,16 +1135,30 @@ function jobApprovalCard(j,i,dupes){
       <span class="jdet-label">📅 Initial interval</span>
       <span class="jdet-val">${esc(j.phase_1_interval)} ${j.interval_conjunction ? esc(j.interval_conjunction.replace('_',' ')) : ''} recurring at ${esc(j.interval)}</span>
     </div>` : '';
-  const hasDetails = j.cautions || j.notes || j.tools_required || (j.spare_parts||[]).length>0 || j.safety_notes || j.source_pages || Object.keys(fp).length>0 || j.requires_isolation || j.phase_1_interval;
+  /* Tables and drawings the procedure refers to — exactly what goes in the job plan. */
+  const tablesHtml = (j.tables||[]).map((t,ti)=>`
+    <div class="jdet-row" style="flex-direction:column;gap:4px">
+      <span class="jdet-label">▦ Table ${ti+1}${t.caption?' — '+esc(t.caption):''}${t.after_step?` <span style="font-weight:normal">(after step ${t.after_step})</span>`:''}</span>
+      <table class="sp-tbl">
+        ${(t.headers||[]).length?`<tr>${t.headers.map(h=>`<th>${esc(h)}</th>`).join('')}</tr>`:''}
+        ${(t.rows||[]).map(r=>`<tr>${r.map(c=>`<td>${esc(c)}</td>`).join('')}</tr>`).join('')}
+      </table>
+    </div>`).join('');
+  const drawingsHtml = (j.drawings||[]).map((d,di)=>`
+    <div class="jdet-row">
+      <span class="jdet-label">🖼 Figure ${di+1}</span>
+      <span class="jdet-val">${esc(d.caption||'Drawing')} — manual p.${esc(String(d.page||''))}${d.after_step?` (after step ${d.after_step})`:''}</span>
+    </div>`).join('');
+  const hasDetails = j.cautions || j.notes || j.tools_required || (j.spare_parts||[]).length>0 || j.safety_notes || j.source_pages || Object.keys(fp).length>0 || j.requires_isolation || j.phase_1_interval || tablesHtml || drawingsHtml;
 
   const detailsBlock = hasDetails ? `
     <div class="jdet" id="jdet${i}">
       <div class="jdet-inner">
-        ${lotoHtml}${phase1Html}${cautionHtml}${safetyHtml}${notesHtml}${toolsHtml}${spHtml}${sourceHtml}
+        ${lotoHtml}${phase1Html}${cautionHtml}${safetyHtml}${notesHtml}${toolsHtml}${spHtml}${tablesHtml}${drawingsHtml}${sourceHtml}
       </div>
     </div>` : '';
 
-  const stepsVal = esc((j.tasks||[]).join('\n'));
+  const stepsVal = esc(stepsText(j.tasks));
   const curInterval = (EDITS[i]?.interval)||j.interval||'';
   const intParsed = parseInterval(curInterval);
   const INT_UNITS = ['Day(s)','Week(s)','Month(s)','Year(s)','Running Hours','As Required'];
@@ -1327,6 +1387,14 @@ function partsToText(parts){
     return q ? `${d} | ${q}` : d;
   }).filter(Boolean).join('\n');
 }
+// Steps shown one per line; lines the manual prints under a step (a warning,
+// a setting range) are shown indented and stay with that step on save.
+function stepsText(tasks){
+  return (tasks||[]).map(t=>String(t).replace(/\n/g,'\n    ')).join('\n');
+}
+function countSteps(text){
+  return (text||'').split('\n').filter(l=>l.trim() && !/^[ \t]/.test(l)).length;
+}
 function textToParts(text){
   return (text||'').split('\n').map(l=>l.trim()).filter(Boolean).map(line=>{
     const bar=line.lastIndexOf('|');
@@ -1345,7 +1413,7 @@ function originalValues(j){
     labor: j.labor||'',
     criteria: j.criteria||'',
     work_type: j.work_type||'PM',
-    steps: (j.tasks||[]).join('\n'),
+    steps: stepsText(j.tasks),
     safety_notes: j.safety_notes||'',
     cautions: j.cautions||'',
     notes: j.notes||'',
@@ -1447,7 +1515,205 @@ function refreshCardPills(i, v){
   const pc = $('#jpill_cri'+i);
   if(pc){ const cv = v.criteria || ''; pc.textContent = cv || '—'; pc.style.display = cv?'':'none'; }
   const ps = $('#jpill_st'+i);
-  if(ps){ const n = (v.steps||'').split('\n').filter(x=>x.trim()).length; if(n>0) ps.textContent = n+' steps'; }
+  if(ps){ const n = countSteps(v.steps); if(n>0) ps.textContent = n+' steps'; }
+}
+
+/* ── Combine jobs ─────────────────────────────────────────────────────────
+   Which jobs belong in one job plan is the maintenance engineer's decision,
+   so the app does not judge it. The "Combine jobs" dropdown under the toolbar
+   lists the extracted jobs; the engineer ticks the ones to merge, then sets
+   the title, the one interval (a Maximo job plan has exactly one) and the
+   steps. The group is kept in COMBINED and sent with /api/generate-docs,
+   where agent/combine.py builds the merged job plan. */
+function _editsPayload(){
+  const p={};
+  Object.entries(EDITS).forEach(([k,v])=>p[String(k)]=v);
+  return p;
+}
+
+/* Title / interval / tag of an extracted job as the engineer last edited it. */
+function _jobLabel(i){
+  const j=EXTRACTED_JOBS[i]||{}, ed=EDITS[i]||{};
+  return {title:ed.title||j.title||j.component||'', interval:ed.interval||j.interval||'', tag:j.tag||''};
+}
+
+function toggleCombinePanel(open){
+  _combineOpen = (open===undefined) ? !_combineOpen : open;
+  if(!_combineOpen) _combineDraft=null;
+  renderCombinePanel();
+}
+
+function renderCombinePanel(){
+  const panel=$('#combinePanel'); if(!panel) return;
+  panel.classList.toggle('open', _combineOpen);
+  const cnt=$('#cmbCount');
+  if(cnt) cnt.textContent = COMBINED.length ? `${COMBINED.length} combined` : '';
+  const body=$('#cmbBody'); if(!body) return;
+  body.style.display = _combineOpen ? '' : 'none';
+  if(!_combineOpen){ body.innerHTML=''; return; }
+  body.innerHTML = _combineDraft ? _combineFormHtml() : `
+    <p class="cmb-help">Tick the jobs you want merged into <b>one job plan</b>. Their steps are
+      joined into one procedure; you set the title and interval in the next step.</p>
+    <input class="jtb-search cmb-search" placeholder="Filter jobs by title, interval or tag…"
+      value="${esc(_combineFilter)}" oninput="_combineFilter=this.value;_refreshCombineList()">
+    <div class="cmb-list" id="cmbList">${_combineRowsHtml()}</div>
+    <div class="cmb-foot" id="cmbFoot">${_combineFootHtml()}</div>`;
+}
+
+function _combineRowsHtml(){
+  const taken=new Set(COMBINED.flatMap(g=>g.indices));   // already in a combined job
+  const q=_combineFilter.toLowerCase().trim();
+  const rows=EXTRACTED_JOBS.map((_,i)=>i).filter(i=>!taken.has(i)).filter(i=>{
+    if(!q) return true;
+    const l=_jobLabel(i);
+    return `${l.title} ${l.interval} ${l.tag}`.toLowerCase().includes(q);
+  }).map(i=>{
+    const l=_jobLabel(i), on=_combineSel.has(i);
+    return `<label class="cmb-row${on?' on':''}" id="cmbRow${i}">
+      <input type="checkbox" ${on?'checked':''} onchange="toggleCombineSel(${i},this.checked)">
+      <span class="cmb-title" title="${esc(l.title)}">${esc(l.title)}</span>
+      <span class="pill pill-sm">${esc(l.interval)}</span>
+      <span class="cmb-tag">${esc(l.tag)}</span>
+    </label>`;
+  }).join('');
+  return rows || '<div class="cmb-empty">No jobs match this filter</div>';
+}
+
+function _combineFootHtml(){
+  const n=_combineSel.size;
+  return `<span class="cmb-sel"><b>${n}</b> selected</span>
+    <button class="btn ghost sm" onclick="_combineSel.clear();renderCombinePanel()" ${n?'':'disabled'}>Clear</button>
+    <button class="btn ok sm" onclick="startCombine()" ${n<2?'disabled':''}>Combine ${n>=2?n+' jobs':'selected'} →</button>`;
+}
+
+/* Filter typing only redraws the list, so the filter box keeps its focus. */
+function _refreshCombineList(){
+  const list=$('#cmbList'); if(list) list.innerHTML=_combineRowsHtml();
+}
+
+function toggleCombineSel(i, on){
+  if(on) _combineSel.add(i); else _combineSel.delete(i);
+  $('#cmbRow'+i)?.classList.toggle('on', on);
+  const foot=$('#cmbFoot'); if(foot) foot.innerHTML=_combineFootHtml();
+}
+
+/* gi undefined → combine the ticked jobs; gi set → edit that combined job. */
+async function startCombine(gi){
+  const editing = gi!==undefined;
+  const indices = editing ? [...COMBINED[gi].indices] : [..._combineSel].sort((a,b)=>a-b);
+  if(indices.length<2){ toast('Select at least two jobs to combine'); return; }
+  _combineOpen=true;
+  _combineDraft={indices, gi, loading:true};
+  renderCombinePanel();
+  $('#combinePanel')?.scrollIntoView({behavior:'smooth', block:'start'});
+  let res;
+  try{
+    const r=await fetch('/api/combine-preview',{
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({session:SID, indices, edits:_editsPayload()})
+    });
+    if(!r.ok){const e=await r.json().catch(()=>({detail:'Request failed'}));throw new Error(e.detail||'Request failed');}
+    res=await r.json();
+  }catch(err){
+    _combineDraft=null; renderCombinePanel(); toast(err.message); return;
+  }
+  if(!_combineDraft) return;                 // panel closed while loading
+  Object.assign(_combineDraft, {loading:false, preview:res.preview, intervals:res.intervals||[]});
+  renderCombinePanel();
+}
+
+function _combineFormHtml(){
+  const d=_combineDraft;
+  if(d.loading) return '<p class="cmb-help">Building the combined job…</p>';
+  const editing=d.gi!==undefined, g=editing ? COMBINED[d.gi] : null, p=d.preview;
+  const curInt = g?.interval || p.interval;
+  const several = d.intervals.length>1;
+  const intField = several
+    ? `<select id="cmb_int">${d.intervals.map(v=>`<option${v===curInt?' selected':''}>${esc(v)}</option>`).join('')}</select>`
+    : `<input id="cmb_int" value="${esc(curInt)}" disabled>`;
+  const members=d.indices.map(i=>{
+    const l=_jobLabel(i);
+    return `<li>${esc(l.title)} <span style="color:var(--muted-2)">· ${esc(l.interval)} · ${esc(l.tag)}</span></li>`;
+  }).join('');
+  return `
+    <p class="cmb-help">Combining <b>${d.indices.length} jobs</b> into one job plan:</p>
+    <ol class="cmb-members">${members}</ol>
+    <div class="jedit open cmb-form">
+      <div class="ef"><label>Job title <span class="ef-hint">start with one job-class verb, e.g. Examine-Clean — under 60 characters</span></label>
+        <input id="cmb_title" maxlength="80" value="${esc(g?.title||p.title)}"></div>
+      <div class="ef-row">
+        <div class="ef"><label>Interval ${several?'<span class="ef-hint">these jobs differ — a job plan has one interval</span>':''}</label>
+          ${intField}</div>
+        <div class="ef"><label>Procedure heading</label>
+          <input id="cmb_proct" value="${esc(g?.procedure_title||p.procedure_title||p.title)}"></div>
+      </div>
+      <div class="ef"><label>Procedure steps (one per line) <span class="ef-hint">a step repeated across the jobs is kept once — reorder or edit as needed</span></label>
+        <textarea id="cmb_steps" rows="10">${esc(g?.steps||stepsText(p.tasks))}</textarea></div>
+      <p class="cmb-help" style="margin:0">Warnings, cautions, notes, tools and spare parts from every job are kept.</p>
+    </div>
+    <div class="cmb-foot">
+      <button class="btn ghost sm" onclick="_combineDraft=null;renderCombinePanel()">← Back</button>
+      <button class="btn ok sm" onclick="confirmCombine()">${editing?'✓ Save combined job':'🔗 Create combined job'}</button>
+    </div>`;
+}
+
+function confirmCombine(){
+  const d=_combineDraft; if(!d||!d.preview) return;
+  const title=$('#cmb_title').value.trim();
+  if(!title){ toast('The combined job needs a title'); return; }
+  const interval=$('#cmb_int').value.trim();
+  const stepsTxt=$('#cmb_steps').value;
+  const merged=stepsText(d.preview.tasks);
+  const group={
+    indices:d.indices, title, interval,
+    procedure_title:$('#cmb_proct').value.trim(),
+    // Only send steps the engineer changed; otherwise the server merges them.
+    steps: stepsTxt.trim()===merged.trim() ? '' : stepsTxt,
+    preview:{...d.preview, title, interval},
+  };
+  if(d.gi!==undefined) COMBINED[d.gi]=group; else COMBINED.push(group);
+  _combineDraft=null; _combineSel.clear(); _combineOpen=false;
+  renderCombinePanel();
+  filterJobs();
+  saveSessionState();
+  toast(`Combined ${d.indices.length} jobs into "${title}"`,'ok');
+}
+
+function uncombine(gi){
+  const g=COMBINED[gi]; if(!g) return;
+  COMBINED.splice(gi,1);
+  renderCombinePanel();
+  filterJobs();
+  saveSessionState();
+  toast(`Split back into ${g.indices.length} separate jobs`);
+}
+
+function combinedJobCard(gi){
+  const g=COMBINED[gi], p=g.preview||{};
+  const nSteps = g.steps ? countSteps(g.steps) : (p.tasks||[]).length;
+  const from = p.combined_from||[];
+  return `<div class="jcard-wrap checked-wrap combo-card" id="cwrap${gi}">
+    <div class="jcard" style="cursor:default">
+      <input type="checkbox" checked data-combo="${gi}" onclick="event.stopPropagation();updateSelCount()">
+      <div class="jinfo">
+        <div class="jtag">${esc(p.tag||'')} · ${esc(p.source_manual||'')}</div>
+        <div class="jtitle">${esc(g.title)}</div>
+        <div class="jmeta">
+          <span class="pill">${esc(g.interval||p.interval||'')}</span>
+          ${p.labor?`<span class="pill">${esc(p.labor)}</span>`:''}
+          ${p.criteria?`<span class="pill">${esc(p.criteria)}</span>`:''}
+          <span class="pill ok">${nSteps} steps</span>
+          <span class="pill combo" title="${esc(from.join('\n'))}">🔗 Combined from ${g.indices.length} jobs</span>
+        </div>
+        <div style="font-size:11.5px;color:var(--muted);margin-top:4px">${from.map(esc).join(' · ')}</div>
+      </div>
+      <div style="display:flex;gap:5px;flex-shrink:0">
+        <button class="jedit-btn" onclick="event.stopPropagation();startCombine(${gi})">✏ Edit</button>
+        <button class="jedit-btn" onclick="event.stopPropagation();uncombine(${gi})" style="color:#c0392b"
+          title="Split back into the original separate jobs">↺ Uncombine</button>
+      </div>
+    </div>
+  </div>`;
 }
 
 /* ══════════════════════════════════════════════════════════
@@ -1457,8 +1723,12 @@ async function doGenerateDocs(){
   const checkedCbs=[...document.querySelectorAll('.jcard-wrap input[type=checkbox]:checked')];
   const checked=checkedCbs.filter(cb=>cb.dataset.idx!==undefined).map(cb=>+cb.dataset.idx);
   const checkedManual=checkedCbs.filter(cb=>cb.dataset.manual!==undefined).map(cb=>+cb.dataset.manual);
+  const combinedPayload=checkedCbs.filter(cb=>cb.dataset.combo!==undefined)
+    .map(cb=>COMBINED[+cb.dataset.combo]).filter(Boolean)
+    .map(g=>({indices:g.indices, title:g.title, procedure_title:g.procedure_title||'',
+              interval:g.interval||'', steps:g.steps||''}));
 
-  if(checked.length===0 && checkedManual.length===0 && MANUAL_JOBS.length===0){
+  if(checked.length===0 && checkedManual.length===0 && combinedPayload.length===0 && MANUAL_JOBS.length===0){
     toast('Select at least one job'); return;
   }
 
@@ -1466,15 +1736,15 @@ async function doGenerateDocs(){
   const btn=$('#genDocsBtn'); btn.disabled=true; btn.innerHTML='<span class="spin"></span> Generating…';
   setPhase(3); showLoading(MSGS_DOCS);
 
-  const editsPayload={};
-  Object.entries(EDITS).forEach(([k,v])=>editsPayload[String(k)]=v);
+  const editsPayload=_editsPayload();
 
   const manualPayload=checkedManual.map(mi=>MANUAL_JOBS[mi]).filter(Boolean);
 
   try{
     const r=await fetch('/api/generate-docs',{
       method:'POST', headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({session:SID, approved_indices:checked, edits:editsPayload, manual_jobs:manualPayload})
+      body:JSON.stringify({session:SID, approved_indices:checked, edits:editsPayload,
+                           manual_jobs:manualPayload, combined_jobs:combinedPayload})
     });
     if(!r.ok){const e=await r.json().catch(()=>({detail:'Request failed'}));throw new Error(e.detail||'Request failed');}
     const data=await r.json();

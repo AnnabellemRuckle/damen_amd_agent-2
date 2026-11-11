@@ -556,6 +556,72 @@ def test_dedup_matches_reworded_titles_for_the_same_procedure():
     assert len(s2._dedup_sections([a, b])) == 1
 
 
+@pytest.mark.parametrize("kept_title,dropped_title", [
+    # Real losses from a Caterpillar C7.1 run: similar wording, different items.
+    ("Examine Coolant Level", "Examine Engine Oil Level"),
+    ("Drain Fuel Water Separator", "Drain Fuel Tank Water Sediment"),
+    ("Replace Primary Fuel Filter Element", "Replace Secondary Fuel Filter"),
+    ("Examine Aftercooler Core", "Examine Water Pump"),
+    ("Examine Engine Mounts", "Examine Turbocharger"),
+    ("Replace Battery", "Service Battery Cable"),
+    ("Examine Belt Tensioner", "Examine Belt"),
+])
+def test_dedup_keeps_jobs_on_different_items(kept_title, dropped_title):
+    same_steps = ["Stop the engine.", "Refer to the Operation and Maintenance Manual.",
+                  "Inspect for damage.", "Record the findings."]
+    a = _sec("GEN-01", "Every 1000 running hours", kept_title, same_steps)
+    b = _sec("GEN-01", "Every 1000 running hours", dropped_title, same_steps)
+    assert len(s2._dedup_sections([a, b])) == 2
+
+
+def test_dedup_keeps_coolant_table_rows_at_the_same_hours():
+    """The Cat coolant table has three 3000 h rows (DEAC 3 years, heavy-duty
+    2 years, SCA-precharge 1 year): different schedule rows, not duplicates."""
+    rows = []
+    for quote in ("3000 hours or 3 years", "3000 hours or 2 years", "3000 hours or 1 year"):
+        sec = _sec("GEN-01", "Every 3000 running hours", "Replace Coolant",
+                   ["Drain the cooling system.", "Flush.", "Fill with new coolant."])
+        sec.field_excerpts = {"interval": quote}
+        rows.append(sec)
+    assert len(s2._dedup_sections(rows)) == 3
+
+
+def test_overhaul_intervals_survive_normalise_and_dedup():
+    """Adding rare intervals must add jobs, never remove any: each row of the
+    coolant table stays its own job through the whole post-processing chain."""
+    table = [
+        ("Replace Coolant Cat ELC", "12000 hours or 6 years"),
+        ("Add Cat ELC Extender", "6000 service hours"),
+        ("Replace Coolant EC-1", "6000 hours or 6 years"),
+        ("Add Extender EC-1", "3000 service hours"),
+        ("Replace Coolant Cat DEAC", "3000 hours or 3 years"),
+        ("Add SCA Cat DEAC", "3000 hours or 3 years"),
+        ("Replace Coolant Heavy-Duty Commercial", "3000 hours or 2 years"),
+        ("Replace Coolant Commercial SCA Precharge", "3000 hours or 1 year"),
+    ]
+    secs = []
+    for title, interval in table:
+        sec = _sec("GEN-01", interval, title,
+                   ["Drain the cooling system.", "Flush the system.", "Fill with coolant."])
+        sec.field_excerpts = {"interval": interval}
+        secs.append(sec)
+    normalised = [s for s in (s2._normalize_and_validate(s) for s in secs) if s]
+    kept = s2._dedup_sections(normalised)
+    assert len(kept) == len(table), [s.title for s in kept]
+    assert {s.interval for s in kept} == {
+        "Every 12000 running hours", "Every 6000 running hours", "Every 3000 running hours"}
+
+
+def test_extraction_prompts_keep_schedule_rows_as_separate_jobs():
+    """The AI instructions must not tell it to fold different intervals into one job."""
+    from agent.guidelines import get_guidelines_prompt
+    for prompt in (s2.SYSTEM_PROMPT, s2.SYSTEM_PROMPT_AUTO):
+        assert "'Every 12000 running hours'" in prompt
+        assert "Never fold a longer" in prompt
+        assert "combine" in prompt.lower()
+    assert "Do NOT merge jobs during" in get_guidelines_prompt()
+
+
 def test_dedup_does_not_merge_across_components_or_intervals():
     jobs = [
         _sec("SEP-01", "1 Day(s)", "Drain Separator", ["Unscrew the valve."]),
@@ -934,6 +1000,61 @@ def test_genuine_diagrams_are_still_embedded(tmp_path, monkeypatch):
     figures = s2._extract_page_images_for_section(pdf, "1")
     assert figures, "a genuine embedded diagram was dropped"
     assert figures[0]["b64"]
+
+
+def _noise_png(tmp_path, name, w, h, seed):
+    """Random-pixel PNG (noise stays above the 5 KB real-figure threshold)."""
+    Image = pytest.importorskip("PIL.Image", reason="Pillow not installed")
+    import random
+    rnd = random.Random(seed)
+    img = Image.new("RGB", (w, h))
+    img.putdata([(rnd.randrange(256), rnd.randrange(256), rnd.randrange(256))
+                 for _ in range(w * h)])
+    path = tmp_path / name
+    img.save(str(path))
+    return str(path)
+
+
+def _logo_manual(tmp_path):
+    """A JOWA-style manual: an OEM logo stored as three thin strips at the top
+    of every page, plus one genuine diagram in the body of page 4."""
+    fpdf = pytest.importorskip("fpdf")
+    strips = [_noise_png(tmp_path, f"logo{i}.png", 600, 60, seed=i) for i in range(3)]
+    logo_block = _noise_png(tmp_path, "logo_block.png", 300, 200, seed=9)
+    diagram = _noise_png(tmp_path, "diagram.png", 400, 300, seed=42)
+    doc = fpdf.FPDF()
+    doc.set_font("Helvetica", size=11)
+    for page_no in range(1, 11):
+        doc.add_page()
+        for i, strip in enumerate(strips):          # sliced logo, header band
+            doc.image(strip, x=10, y=8 + i * 4, w=40)
+        doc.image(logo_block, x=170, y=5, w=25)     # compact logo, header band
+        doc.set_y(40)
+        doc.cell(0, 6, f"Page {page_no}: close all inlet valves and drain the tank.")
+        if page_no == 4:
+            doc.image(diagram, x=20, y=80, w=120)
+    path = tmp_path / "logo_manual.pdf"
+    doc.output(str(path))
+    return str(path)
+
+
+def test_oem_logo_is_not_used_as_a_figure(tmp_path, monkeypatch):
+    """AMD engineer feedback ('pictures are strange, just the logo of the OEM'):
+    a page whose only bitmap is the repeated logo must yield no figures."""
+    from agent.config import CONFIG
+    monkeypatch.setattr(CONFIG, "embed_page_renders", False)
+    monkeypatch.setattr(CONFIG, "embed_figures", True)
+    pdf = _logo_manual(tmp_path)
+    assert s2._extract_page_images_for_section(pdf, "2") == []
+
+
+def test_real_diagram_kept_next_to_oem_logo(tmp_path, monkeypatch):
+    from agent.config import CONFIG
+    monkeypatch.setattr(CONFIG, "embed_page_renders", False)
+    monkeypatch.setattr(CONFIG, "embed_figures", True)
+    pdf = _logo_manual(tmp_path)
+    figures = s2._extract_page_images_for_section(pdf, "4")
+    assert len(figures) == 1, f"expected only the diagram, got {len(figures)}"
 
 
 def test_page_renders_can_be_re_enabled(tmp_path, monkeypatch):
@@ -1491,7 +1612,10 @@ def test_tools_render_alongside_spare_parts(tmp_path):
 
 
 @pytest.mark.parametrize("interval,flagged", [
-    ("Every 3000 running hours", True),    # real manuals do say this
+    ("Every 1500 running hours", True),    # real manuals do say this
+    ("Every 3000 running hours", False),   # overhaul / coolant intervals are allowed
+    ("Every 6000 running hours", False),
+    ("Every 12000 running hours", False),
     ("Every 750 hours", True),
     ("Every 250 running hours", False),
     ("1 Year(s)", False),

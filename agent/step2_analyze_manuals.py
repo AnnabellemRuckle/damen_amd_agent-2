@@ -55,7 +55,7 @@ WHAT HAPPENS TO ONE MANUAL (extract_pm_sections_auto → _process_one)
                             per-field page refs, confidence score and a
                             "grounding" check that quotes really exist in the text.
     9. Clean up           _normalize_and_validate (Maximo interval format,
-                            ontology names, blank labor/criteria) then
+                            ontology names, labor/criteria consistency) then
                             _dedup_sections.
    10. Quality passes     _run_judge_pass (LLM-as-judge flags) and, for the
                             least confident jobs, _run_coherence_check.
@@ -112,6 +112,7 @@ from agent.config import CONFIG
 from agent.feedback_patch import get_patch_store
 from agent.flowchart_extract import extract_flowcharts_from_pdf
 from agent.table_extract import extract_tables_docling
+from agent import drawings as _drawings
 
 try:
     import fitz as _fitz   # PyMuPDF — optional, used for image extraction
@@ -502,6 +503,40 @@ class ManualText:
     source_language: str = ""       # ISO 639-1 code when non-English, e.g. "nl"
 
 
+# A procedure step written "a. ...", "b) ..." is a sub-step of the main step
+# before it (e.g. the heating-element cleaning steps copied in under "Check and
+# clean the heating elements"). Main steps carry no number prefix.
+SUB_STEP_RE = re.compile(r"^\s*\(?([a-z])[.)]\s+")
+
+
+def main_step_indices(tasks: list) -> list[int]:
+    """Positions in `tasks` of the main (numbered) steps, skipping sub-steps."""
+    out, seen_main = [], False
+    for i, t in enumerate(tasks):
+        if not (seen_main and SUB_STEP_RE.match(str(t))):
+            out.append(i)
+            seen_main = True
+    return out
+
+
+def steps_from_text(text: str) -> list[str]:
+    """Steps typed in the review screen (one per line) back into a task list.
+
+    A step can carry extra lines the manual prints under it ("!ATTENTION: Hot
+    water may remain in the unit!"); the screen shows those indented, so an
+    indented line that is not itself an "a." sub-step joins the step above it.
+    """
+    tasks: list[str] = []
+    for line in (text or "").split("\n"):
+        if not line.strip():
+            continue
+        if tasks and line[:1] in (" ", "\t") and not SUB_STEP_RE.match(line):
+            tasks[-1] += "\n" + line.strip()
+        else:
+            tasks.append(line.strip())
+    return tasks
+
+
 @dataclass
 class PMSection:
     """A single preventive maintenance JOB (one procedure at one frequency).
@@ -544,7 +579,12 @@ class PMSection:
     source_pages: str = ""           # e.g. "23", "23-25", "12, 47"
     field_pages: dict = field(default_factory=dict)  # per-field page refs {"tasks": "10", "cautions": "8"}
     field_excerpts: dict = field(default_factory=dict)  # per-field verbatim source quotes for PDF highlighting
-    figure_b64: list = field(default_factory=list)   # [{"b64": ..., "ext": "jpeg"}, ...]
+    # [{"b64", "ext"}, ...]; drawings the job refers to also carry
+    # "page", "caption" and "after_step" (placed after that main step).
+    figure_b64: list = field(default_factory=list)
+    # Tables the procedure refers to, as text so they can be copied and translated:
+    # [{"caption", "headers": [...], "rows": [[...]], "after_step": int}, ...]
+    tables: list = field(default_factory=list)
     confidence: float = 0.0          # 0..1 model self-rated extraction confidence
     confidence_reason: str = ""      # short justification for the confidence score
     grounding_verified: Optional[bool] = None  # True=quotes found in source, False=not found, None=not checked
@@ -852,6 +892,25 @@ def _words_to_lines(word_list: list) -> str:
     return "\n".join(lines)
 
 
+def _column_gutter(words: list, page_width: float) -> Optional[float]:
+    """x of the empty strip between two text columns, or None for one column.
+
+    Words merely landing in the right half is not enough: full-width text has
+    plenty of those, and splitting it cut sentences in two ("2. Drain the
+    tanks completely, open" … "the drain and air inlet valves."). A real
+    two-column page has a vertical strip near the middle that (almost) no
+    word crosses; a single-column page has words crossing every such x.
+    """
+    allowed = max(2, int(len(words) * 0.02))   # a heading may span both columns
+    best_x, best_n = None, None
+    for i in range(36):                          # 0.35 … 0.65 of the page width
+        x = page_width * (0.35 + i * 0.30 / 35)
+        n = sum(1 for w in words if w["x0"] < x < w["x1"])
+        if best_n is None or n < best_n:
+            best_x, best_n = x, n
+    return best_x if best_n is not None and best_n <= allowed else None
+
+
 def _extract_page_text_column_aware(page) -> tuple[str, list]:
     """Extract a page's text, correcting two-column layouts. Returns (text, words).
 
@@ -870,7 +929,9 @@ def _extract_page_text_column_aware(page) -> tuple[str, list]:
     if not words:
         return (page.extract_text(x_tolerance=2, y_tolerance=2) or ""), []
 
-    mid_x = page.width * 0.52
+    mid_x = _column_gutter(words, page.width)
+    if mid_x is None:
+        return _words_to_lines(words), words
     left_words = [w for w in words if w["x0"] < mid_x]
     right_words = [w for w in words if w["x0"] >= mid_x]
 
@@ -1497,6 +1558,208 @@ def _close_quietly(doc) -> None:
             pass
 
 
+# Figure filters — supplier manuals print their logo on every page, often as
+# several thin bitmap strips, and without these filters that logo was the only
+# "figure" a job plan got (AMD engineer feedback: "just the logo of the OEM").
+_FIG_MIN_SIDE_PX = 100        # smaller on either side → icon / bullet
+_FIG_MAX_ASPECT = 5.0         # wider or taller than 5:1 → strip / banner / rule
+_FIG_REPEAT_SHARE = 0.2       # same bitmap, same place on ≥20 % of pages → letterhead
+_FIG_HEADER_BAND = 0.15       # placed entirely in top 15 % of the page
+_FIG_FOOTER_BAND = 0.90       # ... or entirely below 90 % of the page height
+_REPEATED_SIZES_CACHE: dict[tuple, set] = {}
+
+
+def _image_placements(page, img_info) -> set[tuple]:
+    """(width, height, x, y) signatures of one bitmap's placements on a page.
+
+    Position is rounded to 10 pt so tiny layout jitter still matches.
+    """
+    try:
+        rects = page.get_image_rects(img_info[0])
+    except Exception:
+        rects = []
+    return {(img_info[2], img_info[3], round(r.x0 / 10), round(r.y0 / 10))
+            for r in rects}
+
+
+def _repeated_image_sizes(doc) -> set[tuple]:
+    """Placements of bitmaps that recur across the manual (logos, letterheads).
+
+    A letterhead is the same size AND in the same place on every page. Size
+    alone is not enough: OEMs such as Caterpillar export every illustration at
+    one standard size, and those are real figures. Matched on size + position
+    rather than xref because PDF generators often embed the same logo as a
+    separate object on every page. No pixels are decoded, so this stays cheap.
+    """
+    key = (getattr(doc, "name", ""), len(doc))
+    if key in _REPEATED_SIZES_CACHE:
+        return _REPEATED_SIZES_CACHE[key]
+    pages_with: dict[tuple, int] = {}
+    if len(doc) >= 3:
+        for page in doc:
+            sigs = set()
+            for info in page.get_images(full=True):
+                sigs |= _image_placements(page, info)
+            for sig in sigs:
+                pages_with[sig] = pages_with.get(sig, 0) + 1
+    threshold = max(3, int(len(doc) * _FIG_REPEAT_SHARE))
+    repeated = {s for s, n in pages_with.items() if n >= threshold}
+    if len(_REPEATED_SIZES_CACHE) > 8:
+        _REPEATED_SIZES_CACHE.clear()
+    _REPEATED_SIZES_CACHE[key] = repeated
+    return repeated
+
+
+def _is_decorative_image(page, img_info, repeated_sizes) -> bool:
+    """True for logos, header/footer art, strips and icons — not real figures."""
+    width, height = img_info[2], img_info[3]
+    if min(width, height) < _FIG_MIN_SIDE_PX:
+        return True
+    if max(width, height) / max(1, min(width, height)) > _FIG_MAX_ASPECT:
+        return True
+    try:
+        rects = page.get_image_rects(img_info[0])
+    except Exception:
+        rects = []
+    page_h = page.rect.height or 1
+    page_area = abs(page.rect) or 1
+    # A bitmap covering most of the page is a scanned page or a full-page
+    # drawing — the same one recurs on every page of a scan, so it must not
+    # be mistaken for a repeated letterhead.
+    if rects and max(abs(r) for r in rects) / page_area >= 0.5:
+        return False
+    if _image_placements(page, img_info) & repeated_sizes:
+        return True
+    if rects and all(r.y1 <= page_h * _FIG_HEADER_BAND
+                     or r.y0 >= page_h * _FIG_FOOTER_BAND for r in rects):
+        return True
+    return False
+
+
+def _as_step_number(value) -> int:
+    """The AI's "after_step" as a positive int; 0 when missing or invalid."""
+    try:
+        n = int(str(value).strip())
+    except (TypeError, ValueError):
+        return 0
+    return n if n > 0 else 0
+
+
+def _clean_tables(raw) -> list[dict]:
+    """Validate the AI's "tables": every cell a string, rows padded to one width.
+
+    Tables stay text (not pictures) so the engineer can copy and translate
+    them in the job plan — the valve settings and valve/item lists of a P&ID.
+    """
+    tables: list[dict] = []
+    for t in raw if isinstance(raw, list) else []:
+        if not isinstance(t, dict):
+            continue
+        headers = [str(h).strip() for h in (t.get("headers") or []) if h is not None]
+        rows = [[("" if c is None else str(c).strip()) for c in r]
+                for r in (t.get("rows") or []) if isinstance(r, list) and any(r)]
+        if not rows:
+            continue
+        width = max([len(headers)] + [len(r) for r in rows])
+        tables.append({
+            "caption": str(t.get("caption", "")).strip(),
+            "headers": (headers + [""] * width)[:width] if headers else [],
+            "rows": [(r + [""] * width)[:width] for r in rows],
+            "after_step": _as_step_number(t.get("after_step")),
+        })
+    return tables
+
+
+_CAPTION_FILLER = {"the", "a", "an", "of", "for", "and", "to", "in", "on", "per", "see"}
+
+
+def _anchor_to_steps(tasks: list, items: list[dict]) -> list[dict]:
+    """Place each table / figure after the main step that NAMES it.
+
+    "Set all valves according to – Valve settings during normal operation"
+    names Table 1, so the table goes after that step — whatever step number
+    the AI gave (its count is off as soon as it adds or splits a step).
+    Items no step names keep the AI's number.
+    """
+    mains = main_step_indices(tasks)
+    for item in items:
+        words = set(re.findall(r"[a-z0-9]+", str(item.get("caption", "")).lower())) - _CAPTION_FILLER
+        if len(words) < 2:
+            continue
+        for n, idx in enumerate(mains, 1):
+            if words <= set(re.findall(r"[a-z0-9]+", str(tasks[idx]).lower())):
+                item["after_step"] = n
+                break
+    return items
+
+
+def _clean_figure_refs(raw) -> list[dict]:
+    """The AI's "figures": [{page, caption, after_step}] with a valid page number."""
+    refs: list[dict] = []
+    for f in raw if isinstance(raw, list) else []:
+        if isinstance(f, dict) and _as_step_number(f.get("page")):
+            refs.append({"page": _as_step_number(f.get("page")),
+                         "caption": str(f.get("caption", "")).strip(),
+                         "after_step": _as_step_number(f.get("after_step"))})
+    return refs
+
+
+def _drawing_rotation(page) -> int:
+    """Degrees to turn a page render so its text reads left to right.
+
+    Technical drawings are often laid out sideways on a portrait page (the
+    JOWA P&ID is). Text running upward (dir 0,-1) needs +90, downward −90.
+    """
+    up = down = flat = 0
+    try:
+        for block in page.get_text("dict").get("blocks", []):
+            for line in block.get("lines", []):
+                dx, dy = line.get("dir", (1, 0))
+                if abs(dx) >= abs(dy):
+                    flat += 1
+                elif dy < 0:
+                    up += 1
+                else:
+                    down += 1
+    except Exception:
+        return 0
+    if max(up, down) <= flat:
+        return 0
+    return 90 if up >= down else -90
+
+
+def _render_drawing_figure(doc, page_number: int, dpi: int = 150) -> Optional[dict]:
+    """Render the drawing on PDF page `page_number` (1-based) as a figure.
+
+    Cropped to the page content (drawn lines, text, pictures) and turned
+    upright. Used for the drawings a job refers to (P&ID, general
+    arrangement) — those are usually vector line art, which the embedded-image
+    pass cannot see.
+    """
+    idx = page_number - 1
+    if doc is None or not (0 <= idx < len(doc)):
+        return None
+    try:
+        page = doc[idx]
+        boxes = [d.get("rect") for d in page.get_drawings() if d.get("rect")]
+        boxes += [_fitz.Rect(b[:4]) for b in page.get_text("blocks")]
+        for info in page.get_images(full=True):
+            boxes += list(page.get_image_rects(info[0]))
+        content = None
+        for r in boxes:
+            content = r if content is None else content | r
+        clip = page.rect
+        if content is not None and not content.is_empty:
+            clip = (content + (-6, -6, 6, 6)) & page.rect
+        zoom = dpi / 72
+        matrix = _fitz.Matrix(zoom, zoom).prerotate(_drawing_rotation(page))
+        png = page.get_pixmap(matrix=matrix, clip=clip).tobytes("png")
+        return {"b64": base64.b64encode(png).decode(), "ext": "png", "page": page_number}
+    except Exception as exc:
+        logger.debug("  Drawing render failed for page %d: %s", page_number, exc)
+        return None
+
+
 def _extract_page_images_for_section(filepath: str, source_pages_str: str,
                                      max_images: int = 3, doc=None) -> list[dict]:
     """Extract images from the PDF pages where a PM section was found.
@@ -1529,6 +1792,7 @@ def _extract_page_images_for_section(filepath: str, source_pages_str: str,
     try:
         if doc is None:
             doc = _fitz.open(filepath)
+        repeated_sizes = _repeated_image_sizes(doc)
         for pg_idx in page_indices:
             if len(results) >= max_images or pg_idx >= len(doc):
                 break
@@ -1536,10 +1800,12 @@ def _extract_page_images_for_section(filepath: str, source_pages_str: str,
             page_added = False
             scanned = _page_is_scanned(page)
 
-            # Pass 1: embedded bitmap XObjects
+            # Pass 1: embedded bitmap XObjects, minus logos and page decoration
             for img_info in page.get_images(full=True):
                 if len(results) >= max_images:
                     break
+                if _is_decorative_image(page, img_info, repeated_sizes):
+                    continue
                 try:
                     raw = doc.extract_image(img_info[0])
                     data = raw.get("image", b"")
@@ -2369,8 +2635,16 @@ RULES:
 
 JOB COUNTING RULES:
 - One primary recurring action at one interval = ONE job.
-- Same action mentioned at two intervals (e.g. "periodically and after each cycle") → ONE job at
-  the most frequent interval.
+- The SAME sentence giving one task two frequencies (e.g. "periodically and after each cycle") →
+  ONE job at the most frequent interval. This applies ONLY to that wording — see the next rule.
+- Every interval listed in a maintenance schedule or table is its own job. Never fold a longer
+  interval into a shorter one. Overhaul / long-life intervals (3000, 6000, 12000 h and similar)
+  are separate jobs too, even though they occur rarely.
+- A table giving several products or variants each with their own service interval and required
+  maintenance (e.g. a coolant table: Cat ELC change at 12000 h, add extender at 6000 h; EC-1
+  change at 6000 h, add extender at 3000 h; DEAC change at 3000 h, add SCA ...) → ONE job per row
+  AND per required-maintenance action, with the product or variant named in the title.
+- Do NOT combine separate jobs yourself; the Damen engineer combines jobs in the review screen.
 - Conditional supplementary tasks ("if oil compressor → wash"; "if oil-free → check thickness") go
   in "damen_recommendation" of the primary job, NOT as separate jobs.
 - Genuinely different procedures at different intervals are separate jobs.
@@ -2379,7 +2653,11 @@ INTERVAL — map to one of these Maximo formats exactly:
   '1 Day(s)', '2 Day(s)', '7 Day(s)', '14 Day(s)',
   '1 Month(s)', '3 Month(s)', '6 Month(s)', '1 Year(s)', '2 Year(s)',
   'Every 250 running hours', 'Every 500 running hours', 'Every 1000 running hours',
-  'Every 2000 running hours', 'Every 4000 running hours'
+  'Every 2000 running hours', 'Every 3000 running hours', 'Every 4000 running hours',
+  'Every 6000 running hours', 'Every 12000 running hours'
+  Any 'N Day(s)', 'N Month(s)', 'N Year(s)' is also valid, e.g. '4 Month(s)'.
+  "X times per year" → every 12/X months, shortest end of a range ("2-3 times per year" → '4 Month(s)')
+  "N hours or M years, whichever comes first" → the running-hours value; put the calendar part in "notes"
   "as required" / "on condition" / no interval → "As Required"
   "daily" / "after each use" / "after each operating cycle" /
   "at the end of every operating cycle" / "end of every operating cycle" → "1 Day(s)"
@@ -2935,6 +3213,7 @@ def _build_pmsection(item: dict, fallback_source: str = "") -> Optional[PMSectio
             work_type          = str(item.get("work_type", "PM")).strip() or "PM",
             damen_recommendation = str(item.get("damen_recommendation", "")).strip(),
             spare_parts        = [p for p in item.get("spare_parts", []) if isinstance(p, dict)],
+            tables             = _anchor_to_steps(raw_tasks, _clean_tables(item.get("tables"))),
             source_pages       = str(item.get("source_pages", "")).strip(),
             raw_excerpt        = str(item.get("raw_excerpt", ""))[:1000],
             field_excerpts     = field_excerpts,
@@ -3295,8 +3574,22 @@ If equipment has a daily drain, a 250h seal inspection, and an annual overhaul �
 
 JOB COUNTING RULES — apply before you write any output:
 - One section describing ONE primary recurring action at ONE interval = ONE job.
-- If the SAME section mentions the same action at TWO intervals (e.g. "periodically... and also after
+- If the SAME sentence gives one action two frequencies (e.g. "periodically... and also after
   each operating cycle"), use the MOST FREQUENT interval for ONE job — do NOT create two jobs.
+  This applies ONLY to that wording. It does NOT apply to a schedule or table — see below.
+- EVERY interval listed in a maintenance schedule or table is its own job. Never fold a longer
+  interval into a shorter one, and never drop a task because the same component already has a job.
+  Overhaul / long-life intervals (3000, 6000, 12000 running hours and similar) are separate jobs
+  too, even though they occur rarely — extract all of them.
+- A table that gives several products or variants, each with its own service interval and required
+  maintenance, is ONE job per row AND one job per required-maintenance action. Name the product or
+  variant in the title so the jobs can be told apart. Example — a coolant table:
+    Cat ELC: change every 12000 h → one job; add Cat ELC Extender at 6000 h → another job
+    EC-1 coolant: change every 6000 h → one job; add Extender at 3000 h → another job
+    Cat DEAC: change every 3000 h → one job; add SCA at maintenance intervals → another job
+    ... and so on for every row.
+- Do NOT combine separate jobs yourself, even on the same equipment at the same interval: the
+  Damen engineer combines jobs in the review screen. Extract each one on its own.
 - Conditional supplementary tasks ("if the compressor uses oil, also wash with solvents";
   "if used with an oil-free compressor, also check thickness") are NOT separate PM jobs.
   They apply only to certain equipment variants and must be captured in "damen_recommendation"
@@ -3312,13 +3605,24 @@ PROCEDURE STEPS ("tasks"):
 - Copy each step WORD FOR WORD from the manual where the manual gives explicit numbered steps.
 - If the procedure is presented as a TABLE, treat each relevant row as one step. When column
   headers give context, prefix the value: e.g. "Check oil level: Between MIN and MAX marks".
-- If a step references a figure or table, keep the reference: e.g. "See Figure 3-2."
-- Do NOT include any safety/warning sentences in "tasks" — those belong in "safety_notes" or "cautions".
+- If a step references a figure or table, keep the reference: e.g. "See Figure 3-2." — unless that
+  figure or table is copied into the job (see REFERENCED CONTENT), then refer to it as "Figure 1" /
+  "Table 1".
+- NEVER add a step the manual does not give, and never split, merge or reword a numbered OEM step.
+  If the manual has 11 numbered steps, the job has exactly those 11 main steps.
+- WARNINGS INSIDE THE PROCEDURE stay where the manual puts them. A warning, "!ATTENTION" or
+  caution line printed between the steps you copy (e.g. "!ATTENTION: Hot water may remain in the
+  unit!" straight after "Switch off the water and empty the unit.") is kept in THAT step, on a new
+  line ("\\n") after the step text, word for word. Sentences that are part of a step ("Do not get
+  the electric-terminals wet.") stay in the step. Such text is NOT repeated in "safety_notes" or
+  "cautions" — those are only for hazards that no step already states.
 - Do NOT include the DAMEN General Warning text ("Make sure to read the Safety guidelines...") anywhere
   in "tasks" — it is added automatically and must NOT appear in the steps.
-- PHYSICAL DRAIN / VALVE OPERATIONS: When the manual describes draining by unscrewing/opening a
-  valve or plug, ALWAYS include AT MINIMUM these three steps — add further steps only when the
-  manual explicitly describes them (e.g. "inspect valve seat", "apply thread sealant"):
+- PHYSICAL DRAIN / VALVE OPERATIONS: ONLY when the manual describes draining in a single prose
+  sentence (no numbered procedure), e.g. "Periodically drain the separator by unscrewing the
+  valve", spell it out as AT MINIMUM these three steps. NEVER apply this to a numbered procedure:
+  "2. Drain the tanks completely, open the drain and air inlet valves." is copied as it is, with no
+  steps added after it. Add further steps only when the manual explicitly describes them:
     Step 1: "Drain [full equipment description, e.g. 'centrifugal separator'] manually by
             unscrewing the valve. [If the manual mentions an automatic alternative, append:
             'In case of an auto drain system, see the respective manual.']"
@@ -3333,11 +3637,11 @@ PROCEDURE STEPS ("tasks"):
   Never reduce a drain procedure to fewer than 3 steps even when the manual describes it in one sentence.
 
 DURATION ("estimated_duration"):
-- ONLY report a duration when the manual EXPLICITLY states a time
-  (e.g. "takes approximately 10 minutes", "allow 2 hours for this operation").
-- If the manual does NOT state a duration, output an empty string "".
-- Never estimate from step count. Never guess.
-- Copy the value as stated in the manual: "30 minutes", "2 hours", etc.
+- When the manual states a time, copy it ("30 minutes", "2 hours").
+- Otherwise give the Damen planning estimate for the whole job, first step to last step, as a
+  whole number of hours (use "0.5 hours" only for jobs clearly under an hour). Base it on the work
+  itself, e.g. draining, opening, cleaning, chlorinating and refilling a water heater → "4 hours".
+  The engineer confirms or corrects it in the review screen.
 
 INTERVAL ("interval"):
 - Intervals are frequently in maintenance TABLES — look for columns or rows labelled
@@ -3348,7 +3652,8 @@ INTERVAL ("interval"):
   '1 Month(s)', '3 Month(s)', '6 Month(s)',
   '1 Year(s)', '2 Year(s)',
   'Every 250 running hours', 'Every 500 running hours', 'Every 1000 running hours',
-  'Every 2000 running hours', 'Every 4000 running hours'
+  'Every 2000 running hours', 'Every 3000 running hours', 'Every 4000 running hours',
+  'Every 6000 running hours', 'Every 12000 running hours'
 - Mappings (use the shortest end of any range):
   "daily" / "after each use" / "every shift" / "every operating cycle" /
   "at the end of every operating cycle" / "after each operating cycle" /
@@ -3365,7 +3670,18 @@ INTERVAL ("interval"):
   "500 h" / "500 operating hours" / "500h" → 'Every 500 running hours'
   "1000 h" / "1,000 h" / "1000h" → 'Every 1000 running hours'
   "2000 h" / "2,000 h" / "2000h" → 'Every 2000 running hours'
+  "3000 h" / "3,000 h" / "3000 service hours" → 'Every 3000 running hours'
   "4000 h" / "4,000 h" / "4000h" → 'Every 4000 running hours'
+  "6000 h" / "6,000 h" / "6000 service hours" → 'Every 6000 running hours'
+  "12000 h" / "12,000 h" / "12000 service hours" → 'Every 12000 running hours'
+- Any whole number of days, months or years is a valid calendar interval: 'N Day(s)',
+  'N Month(s)', 'N Year(s)' (e.g. '4 Month(s)', '3 Year(s)').
+- "X times per year" → every 12/X months, using the SHORTEST end of a range:
+  "2-3 times per year" → '4 Month(s)'; "twice a year" → '6 Month(s)'; "4 times a year" → '3 Month(s)'.
+  "X times per month" → every 30/X days; "X times per week" → every 7/X days (round down).
+- "N hours or M years, whichever comes first" where M years is NOT one of the calendar values
+  above (e.g. "12000 hours or 6 years", "3000 hours or 3 years") → use the running-hours value and
+  write the calendar part in "notes" (e.g. "Or every 6 years, whichever comes first.").
 - If "as required" / "when necessary" / "on condition" / no interval stated → "As Required"
 - For initial/commissioning tasks (e.g. "first 50 hours") → literal phrasing: "First 50 running hours"
 
@@ -3383,12 +3699,13 @@ TWO-PHASE INTERVALS — when the manual states a first-time (one-time) trigger T
     → interval: "1 Year(s)", phase_1_interval: "", interval_conjunction: "or_whichever_first",
       note: encode the hours part in interval as "1 Year(s)" (calendar primary)
 
-LABOR ("labor") — leave "" unless the manual explicitly states who performs the task.
-Do NOT guess or infer labor codes from task complexity. The Damen engineer assigns these in Maximo.
-Reference values if the manual states them: "OLM - CHIEF" | "OLM - DECK" | "ILM - SHORE" | "DLM - EXTERNAL"
+LABOR ("labor") — apply the Damen LABOR decision tree from the guidelines:
+"OLM - CHIEF" (machinery the crew can maintain with tools aboard — engines, pumps, separators,
+water heaters, ...) | "OLM - DECK" (deck, safety, nautical) | "ILM - SHORE" | "DLM - EXTERNAL".
 
-CRITERIA ("criteria") — leave "" unless the manual explicitly states the operational state required.
-Do NOT guess ("Sailing", "In port", etc.) when the manual does not specify. Leave blank for Maximo assignment.
+CRITERIA ("criteria") — apply the Damen CRITERIA rules: "Sailing" for OLM jobs done during normal
+operation; "In port", "Docking" or "Stored" only when their rule applies. Never "Sailing" for ILM/DLM.
+The engineer confirms both values in the review screen.
 
 SAFETY NOTES ("safety_notes"):
 - ONLY fill in when there is a job-specific warning BEYOND the standard DAMEN General Warning.
@@ -3420,11 +3737,51 @@ TITLE ("title"):
   GOOD: "Drain Separator Manually", "Inspect Seal Condition", "Replace Filter Element"
   BAD:  "Drain Condensate from Separator Manually", "Inspect Separator Seal Condition Visually"
 
+- When the steps both check/inspect AND clean the same equipment, the title starts with
+  "Examine-Clean" (e.g. "Examine-Clean Water Heater"); check/inspect AND replace → "Examine-Replace".
+- Name the equipment by the plain English name the crew uses, not the supplier's trade term:
+  a calorifier / hot-water calorifier → "Water Heater".
+
 PROCEDURE TITLE ("procedure_title"):
 - The heading shown above the procedure steps in the job plan document.
-- Action-noun phrase, no extra qualifiers: "Drain Condensate from Separator",
-  "Inspect Shaft Seal", "Replace Oil Filter"
-- Do NOT add qualifiers like "with Manual Valve", "Using Solvent", etc.
+- Use exactly the same text as "title" (e.g. "Examine-Clean Water Heater").
+
+═══ REFERENCED CONTENT — make the job plan self-contained ═══
+A technician only gets the job plan, not the manual. So when a step points elsewhere:
+- SUB-PROCEDURES: a step that refers to another procedure in the manual or its attachments
+  ("see Immersion Heaters", "according to the heating element manufacturer's Maintenance and
+  Cleaning procedure", "Start the system, see Control cabinet") → copy that procedure's steps
+  word for word as sub-steps directly after the step. Write each sub-step as its own "tasks"
+  entry starting with a letter: "a. Switch off the current to the unit.", "b. ...". Give
+  sub-steps the step_type of their content. Main steps keep no number prefix.
+  · Remove the pointer from the main step, because the steps now follow it: "... "Maintenance and
+    Cleaning" procedure. See– Immersion Heaters, for reference" → "... "Maintenance and Cleaning"
+    procedure as stated below."; "Start the system, see – Control cabinet." → "Start the system.".
+  · Copy only the sub-steps that do what the main step says. "Start the system" gets the start-up
+    steps (main switch, alarm reset, start switch, select heating elements) — NOT restart-after-
+    power-loss, fault/alarm handling or troubleshooting text from the same section.
+  · Keep everything printed under a sub-step with that sub-step, on new lines ("\\n"): warnings
+    ("!ATTENTION: Hot water may remain in the unit!") and explanations or setting ranges ("This
+    can be adjusted inside each heating element connection box. The temperature range is ...").
+- TABLES: a step that refers to a table or a list of settings ("Set all valves according to
+  Valve settings during normal operation", torque values, clearances) → put that table in
+  "tables" with its headers and rows copied exactly (translated to English), and refer to it in
+  the step text as "Table 1", "Table 2" ... in the order the tables appear.
+  · When the settings are for items shown on a drawing (valve positions on a P&ID), the step
+    refers to both: "Set all valves according to Figure 1 & Table 1.", and the settings table's
+    caption is "Reference figure 1". Number tables in document order: settings table = Table 1,
+    "Description per valve/item" = Table 2.
+- DRAWING ITEMS: when the job names valves, items or components that a drawing identifies by
+  number or tag (P&ID, general arrangement, parts list — e.g. V01-V08, PI01, LS01), add a table
+  "Description per valve/item" with columns "Valve/item no." and "Description" (plus any other
+  columns the drawing legend gives, such as "Thread" or "DN") listing every numbered item on that
+  drawing, taken from its legend / parts list. Tables are text so they can be copied and translated.
+- FIGURES: add that drawing to "figures" with the PDF page number of the drawing itself (use the
+  [PAGE N] marker of the page that holds the drawing, not the page that mentions it) and a short
+  caption (e.g. "Instrument diagram"). Refer to it in the step as "Figure 1".
+- "after_step": for every table and figure, the number of the MAIN step that refers to it,
+  counting main steps only (1 = first main step). The document places it right after that step.
+- Only add tables / figures the job actually refers to. No reference → empty lists.
 
 ═══ PRONOUN / COREFERENCE RULE ═══
 When writing task descriptions, ALWAYS replace pronouns and vague references with their
@@ -3472,9 +3829,9 @@ The "jobs" value is an array of job objects. No markdown, no preamble.
   "title": "job title starting with approved verb",
   "procedure_title": "heading for the procedure block",
   "interval": "Maximo interval from allowed list above",
-  "labor": "'' unless manual explicitly states who performs it — NEVER guess",
-  "criteria": "'' unless manual explicitly states operational state — NEVER guess",
-  "estimated_duration": "e.g. '0.1 hours'",
+  "labor": "OLM - CHIEF | OLM - DECK | ILM - SHORE | DLM - EXTERNAL (Damen decision tree)",
+  "criteria": "Sailing | In port | Docking | Stored (Damen criteria rules)",
+  "estimated_duration": "stated time, or Damen planning estimate e.g. '4 hours'",
   "work_type": "PM | CERT | IN",
   "tasks": ["verbatim step 1 from manual", "verbatim step 2 from manual"],
   "step_types": ["SAFETY_PREREQUISITE|PREPARATORY|PROCEDURE_STEP|VERIFICATION", "..."],
@@ -3488,6 +3845,8 @@ The "jobs" value is an array of job objects. No markdown, no preamble.
   "damen_recommendation": "Damen best-practice addition for vague OEM text, or empty string",
   "spare_parts": [{"description": "part name", "quantity": "qty"}],
   "tools_required": "special tools required or empty string",
+  "tables": [{"caption": "e.g. 'Valve settings during normal operation'", "headers": ["Valve no.", "Open", "Closed"], "rows": [["V01", "", "CLOSED"]], "after_step": 11}],
+  "figures": [{"page": 10, "caption": "e.g. 'Instrument diagram'", "after_step": 11}],
   "raw_excerpt": "first 300 chars of the source passage",
   "confidence": "number 0.0-1.0 — your confidence that this job (interval + steps) is correct and complete based ONLY on explicit manual content. Use >=0.8 when the manual states it clearly, 0.5-0.8 when partially inferred, <0.5 when the interval or steps were uncertain or reconstructed.",
   "confidence_reason": "one short sentence explaining the confidence score (e.g. 'Interval and steps taken verbatim from maintenance table' or 'Interval inferred; manual gave no explicit frequency')",
@@ -3527,7 +3886,7 @@ CORRECT OUTPUT — 1 job (not 3):
     "supplier": "Hypersep",
     "section_title": "5.2 Maintenance",
     "title": "Drain Separator Manually",
-    "procedure_title": "Drain Condensate from Separator",
+    "procedure_title": "Drain Separator Manually",
     "interval": "1 Day(s)",
     "labor": "",
     "criteria": "",
@@ -3559,13 +3918,10 @@ WHY 1 job, not 3:
 - "Periodically" maps to "1 Day(s)" — ONE interval, ONE job.
 - Oil-wash and sleeve-check are conditional on equipment variant, NOT recurring PM steps.
   They belong in "damen_recommendation", never as separate jobs.
-- The drain sequence always produces AT MINIMUM 3 tasks (open → drain → re-tighten); additional
-  steps are only added when the manual explicitly describes them after re-tightening.
-
-IMPORTANT OVERRIDE — labor and criteria fields:
-Output "" (empty string) for BOTH "labor" and "criteria" in every extracted job.
-Do NOT apply default labor codes or criteria from any guideline section.
-Damen maintenance engineers will assign labor and criteria values in Maximo after reviewing the job plans.
+- This one-sentence drain produces AT MINIMUM 3 tasks (open → drain → re-tighten). That expansion is
+  ONLY for prose like this; a manual's own numbered steps are copied as they are, never extended.
+- The labor / criteria / duration values of this example are blank only because the excerpt is
+  too short to judge; for real jobs fill them in following the rules above.
 """
 
 # ── Runtime gold-standard example loader ──────────────────────────────────────
@@ -3679,6 +4035,7 @@ def _load_gold_examples(context: Optional[dict] = None, max_examples: int = 3) -
     Each example is a numbered subfolder under input/examples/:
       001/
         manual_a.pdf      ← one or more source PDFs
+        excerpt.txt       ← optional: the manual text to show instead of the PDFs
         output.json       ← correct PMSection JSON array
         metadata.json     ← optional: {"equipment_class": "pump", "language": "en",
                                         "structure": "tabular"}
@@ -3707,7 +4064,8 @@ def _load_gold_examples(context: Optional[dict] = None, max_examples: int = 3) -
             continue
 
         pdf_files = sorted(f for f in os.listdir(subdir) if f.lower().endswith(".pdf"))
-        if not pdf_files:
+        excerpt_path = os.path.join(subdir, "excerpt.txt")
+        if not pdf_files and not os.path.isfile(excerpt_path):
             continue
 
         try:
@@ -3717,7 +4075,12 @@ def _load_gold_examples(context: Optional[dict] = None, max_examples: int = 3) -
             logger.warning("_load_gold_examples: skipping %s/output.json — %s", subdir_name, exc)
             continue
 
-        excerpt = _get_example_text(subdir, pdf_files)
+        # excerpt.txt = the exact manual pages the engineer worked from (better
+        # than an automatic pick from a long manual); otherwise use the PDFs.
+        if os.path.isfile(excerpt_path):
+            excerpt = open(excerpt_path, encoding="utf-8").read().strip()
+        else:
+            excerpt = _get_example_text(subdir, pdf_files)
         if not excerpt:
             logger.warning("_load_gold_examples: skipping %s — text extraction failed", subdir_name)
             continue
@@ -4071,7 +4434,7 @@ def _heuristic_confidence(section: "PMSection", item: dict,
 
     if getattr(section, "source_pages", ""):
         score += 0.10
-    if section.interval in _CANONICAL_INTERVALS:
+    if is_maximo_interval(section.interval):
         score += 0.08
 
     n_tasks = len(section.tasks)
@@ -4127,7 +4490,7 @@ def _heuristic_confidence(section: "PMSection", item: dict,
         "has_interval_quote": bool(fq.get("interval")) if isinstance(fq, dict) else False,
         "has_tasks_quote": bool(fq.get("tasks")) if isinstance(fq, dict) else False,
         "has_source_pages": bool(getattr(section, "source_pages", "")),
-        "interval_canonical": section.interval in _CANONICAL_INTERVALS,
+        "interval_canonical": is_maximo_interval(section.interval),
         "field_completeness": round(completeness, 2),
         "logprob_entropy": round(logprob_entropy, 3),
         "heuristic_score": 0.0,  # filled in below after clamp
@@ -4167,9 +4530,55 @@ _CANONICAL_INTERVALS = frozenset({
     "1 Year(s)", "2 Year(s)",
     "Every 250 running hours", "Every 500 running hours",
     "Every 1000 running hours", "Every 2000 running hours",
-    "Every 4000 running hours",
+    "Every 3000 running hours", "Every 4000 running hours",
+    # Overhaul / coolant-change intervals (e.g. Caterpillar coolant table).
+    "Every 6000 running hours", "Every 12000 running hours",
     "As Required",
 })
+
+# Maximo's calendar trigger is a whole number plus a unit, so any "N Day(s)",
+# "N Month(s)" or "N Year(s)" is schedulable — Damen job plans use e.g.
+# "4 Month(s)". Running hours stay limited to the list above.
+_CALENDAR_INTERVAL_RE = re.compile(r"^[1-9]\d* (?:Day|Month|Year)\(s\)$")
+
+
+def is_maximo_interval(interval: str) -> bool:
+    """True when Maximo can schedule `interval` exactly as written."""
+    s = (interval or "").strip()
+    return s in _CANONICAL_INTERVALS or bool(_CALENDAR_INTERVAL_RE.match(s))
+
+
+_COUNT_WORDS = {"once": 1, "one": 1, "twice": 2, "two": 2, "thrice": 3, "three": 3,
+                "four": 4, "five": 5, "six": 6, "eight": 8, "ten": 10, "twelve": 12}
+_COUNT = r"(\d+|" + "|".join(_COUNT_WORDS) + r")"
+_PER_PERIOD_RE = re.compile(
+    _COUNT + r"(?:\s*(?:-|–|to|or)\s*" + _COUNT + r")?\s*(?:times?\s+)?"
+    r"(?:per|a|an|each|every)\s+(year|annum|month|week)\b")
+
+
+def _per_period_interval(low: str) -> str:
+    """'2-3 times per year' → '4 Month(s)'; '' when the text is not a frequency.
+
+    Uses the larger count of a range — the guidelines' rule to take the
+    shortest interval. A count that does not divide the period evenly is
+    expressed in days, rounded down so maintenance is never later than stated.
+    """
+    m = _PER_PERIOD_RE.search(low)
+    if not m:
+        return ""
+    counts = [_COUNT_WORDS.get(g, None) or int(g) for g in m.group(1, 2) if g]
+    times, period = max(counts), m.group(3)
+    if times <= 0:
+        return ""
+    if period in ("year", "annum"):
+        if times == 1:
+            return "1 Year(s)"
+        if 12 % times == 0:
+            return f"{12 // times} Month(s)"
+        return f"{max(1, 365 // times)} Day(s)"
+    if period == "month":
+        return "1 Month(s)" if times == 1 else f"{max(1, 30 // times)} Day(s)"
+    return f"{max(1, 7 // times)} Day(s)"                     # week
 
 
 
@@ -4193,15 +4602,31 @@ def _normalize_interval(interval: str) -> str:
 
     low = s.lower()
 
-    # Running hours — extract numeric part then match to nearest canonical value
+    # A one-time trigger ("First 500 running hours", "Initial 50 h") is a
+    # different job from the recurring one. Mapping it to "Every 500 running
+    # hours" turned a one-off into a repeating job and then deduplicated it away.
+    if re.match(r"(first|initial(ly)?|after (the )?first)\b", low):
+        return s
+
+    # "2-3 times per year", "twice a year" → the period divided by the count.
+    # These used to fall through to the "year" rule and become "1 Year(s)":
+    # a cleaning the manual wants 2-3 times a year scheduled once a year.
+    per_period = _per_period_interval(low)
+    if per_period:
+        return per_period
+
+    # Running hours — extract numeric part then match to nearest canonical value.
+    # "service" / "operating" / "engine" hours is Caterpillar-style wording.
     rh_m = re.search(
-        r"(\d[\d,]*)\s*(?:running[- ]hours?|running[- ]hrs?|r\.?h\.?|hours?|h\b)",
+        r"(\d[\d,]*)\s*(?:(?:service|operating|engine)\s+)?"
+        r"(?:running[- ]hours?|running[- ]hrs?|r\.?h\.?|hours?|h\b)",
         low,
     )
     if rh_m:
         try:
             hours = int(rh_m.group(1).replace(",", ""))
-            for h in (250, 500, 1000, 2000, 4000):
+            # 3000 / 6000 / 12000 h: overhaul and coolant-change intervals.
+            for h in (250, 500, 1000, 2000, 3000, 4000, 6000, 12000):
                 if hours == h:
                     return f"Every {h} running hours"
         except ValueError:
@@ -4216,46 +4641,45 @@ def _normalize_interval(interval: str) -> str:
     )):
         return "1 Day(s)"
 
-    # Explicit day counts
-    if re.search(r"\b1\s*day\b", low) or low.strip() == "day":
-        return "1 Day(s)"
-    if re.search(r"\b2\s*day", low) or "every other day" in low:
+    # Days — Maximo takes any whole number of days, months or years, as the
+    # Damen job plans do ("4 Month(s)"), so the stated number is kept rather
+    # than snapped to a short list (which turned "every 3 years" into 1 year).
+    if "every other day" in low:
         return "2 Day(s)"
-    if re.search(r"\b7\s*day", low):
-        return "7 Day(s)"
-    if re.search(r"\b14\s*day", low) or "fortnight" in low or "biweek" in low:
+    if "fortnight" in low or "biweek" in low:
         return "14 Day(s)"
+    day_m = re.search(r"(\d+)\s*days?\b", low)
+    if day_m and int(day_m.group(1)) > 0:
+        return f"{int(day_m.group(1))} Day(s)"
+    if low.strip() == "day":
+        return "1 Day(s)"
 
-    # Weekly
-    if "week" in low and "2 week" not in low and "fortnight" not in low:
+    # Weeks → days ("every 3 weeks" → 21 Day(s))
+    week_m = re.search(r"(\d+)\s*weeks?\b", low)
+    if week_m and int(week_m.group(1)) > 0:
+        return f"{7 * int(week_m.group(1))} Day(s)"
+    if "week" in low:
         return "7 Day(s)"
 
-    # Fortnightly / biweekly
-    if "fortnight" in low or re.search(r"\b2\s*week", low):
-        return "14 Day(s)"
-
-    # Monthly variants — extract numeric prefix
-    month_m = re.search(r"(\d+)\s*month", low)
-    n_months = int(month_m.group(1)) if month_m else 0
+    # Months
     if "quarter" in low:
         return "3 Month(s)"
     if re.search(r"semi[- ]?annual|bi[- ]?annual|half[- ]?year", low):
         return "6 Month(s)"
-    if n_months == 1 or (n_months == 0 and "month" in low):
+    month_m = re.search(r"(\d+)\s*months?\b", low)
+    if month_m and int(month_m.group(1)) > 0:
+        n_months = int(month_m.group(1))
+        if n_months % 12 == 0:
+            return f"{n_months // 12} Year(s)"
+        return f"{n_months} Month(s)"
+    if "month" in low:
         return "1 Month(s)"
-    if n_months == 3:
-        return "3 Month(s)"
-    if n_months == 6:
-        return "6 Month(s)"
-    if n_months == 12:
-        return "1 Year(s)"
 
-    # Annual / yearly
-    year_m = re.search(r"(\d+)\s*year", low)
-    n_years = int(year_m.group(1)) if year_m else 0
+    # Years
+    year_m = re.search(r"(\d+)\s*years?\b", low)
+    if year_m and int(year_m.group(1)) > 0:
+        return f"{int(year_m.group(1))} Year(s)"
     if "annual" in low or "yearly" in low or "year" in low:
-        if n_years == 2:
-            return "2 Year(s)"
         return "1 Year(s)"
 
     # "As required" aliases
@@ -4339,7 +4763,7 @@ def _normalize_and_validate(section: "PMSection") -> Optional["PMSection"]:
 
     Enforces rules that must hold regardless of model output:
     - Drops sections with no tasks (no usable procedure).
-    - Clears labor / criteria (Damen assigns these in Maximo).
+    - Keeps labor / criteria Damen-consistent (never "Sailing" for ILM / DLM work).
     - Normalizes the interval to the canonical Maximo value.
     - Lowers confidence when the interval could not be resolved.
     - Resets work_type to 'PM' when the model returned an invalid value.
@@ -4350,14 +4774,10 @@ def _normalize_and_validate(section: "PMSection") -> Optional["PMSection"]:
         logger.debug("  Dropping section (no tasks): %r", section.title or section.section_title)
         return None
 
-    # Enforce blank labor / criteria
-    if section.labor or section.criteria:
-        logger.debug(
-            "  Clearing labor=%r criteria=%r on %r (assigned in Maximo)",
-            section.labor, section.criteria, section.title,
-        )
-        section.labor = ""
-        section.criteria = ""
+    # Labor / criteria are proposed by the model from the Damen decision tree
+    # (engineers confirm them in review). Only enforce the hard rule.
+    if section.criteria == "Sailing" and section.labor.startswith(("ILM", "DLM")):
+        section.criteria = "In port"
 
     # Normalize component name via ontology
     canonical, maximo_type = _normalize_component_name(section.component_name)
@@ -4407,8 +4827,27 @@ def _procedure_fingerprint(sec: "PMSection") -> set[str]:
     return {w for w in words if w not in _EN_MARKERS}
 
 
+# Job-class verbs, filler and generic part words stripped from a title to
+# leave WHAT is maintained ('Primary Fuel Filter Element' → primary fuel filter).
+_TITLE_ACTION_WORDS = frozenset("""
+    adjust calibrate change check clean drain examine grease inspect lubricate
+    measure megger obtain overhaul paint prime renew replace sample service
+    sound survey test wash the and of for a an to manually daily
+    element assembly unit complete
+""".split())
+
+
+def _title_object_words(title: str) -> set[str]:
+    """The words of a title naming the maintained item ('engine oil level').
+
+    Plurals are folded ('seals' → 'seal') so rewordings still match.
+    """
+    words = re.findall(r"[a-z0-9]+", (title or "").lower())
+    return {w[:-1] if len(w) > 3 and w.endswith("s") else w
+            for w in words if w not in _TITLE_ACTION_WORDS}
+
+
 def _same_procedure(a: "PMSection", b: "PMSection",
-                    title_threshold: float = 0.75,
                     overlap_threshold: float = 0.6) -> bool:
     """True when two jobs describe the same procedure, not merely the same
     component at the same frequency.
@@ -4416,11 +4855,30 @@ def _same_procedure(a: "PMSection", b: "PMSection",
     A pump can legitimately have several distinct 250-hour jobs — inspect the
     seals, replace the filter, clean the bowl. Treating component+interval alone
     as the identity silently deleted all but one of them.
+
+    With titles on both, the jobs match only when they name the same item
+    ('Drain Separator' / 'Drain the Separator Manually'). A loose title-
+    similarity ratio, and step overlap, used to merge different items that
+    share wording — 'Examine Engine Oil Level' vs 'Examine Coolant Level',
+    'Replace Secondary Fuel Filter' vs 'Replace Primary Fuel Filter Element',
+    'Examine Belt' vs 'Examine Belt Tensioner' — real jobs silently lost from
+    a Caterpillar C7.1 run. Losing a job is worse than showing a possible
+    duplicate: the review screen marks those, and the engineer unticks them.
     """
-    ta, tb = (a.title or a.section_title or "").lower().strip(), \
-             (b.title or b.section_title or "").lower().strip()
-    if ta and tb and difflib.SequenceMatcher(None, ta, tb).ratio() >= title_threshold:
-        return True
+    # Different verbatim interval statements are different schedule rows
+    # (e.g. "3000 hours or 3 years" vs "3000 hours or 1 year").
+    qa = re.sub(r"\s+", " ", ((a.field_excerpts or {}).get("interval") or "").lower()).strip()
+    qb = re.sub(r"\s+", " ", ((b.field_excerpts or {}).get("interval") or "").lower()).strip()
+    if qa and qb and qa not in qb and qb not in qa:
+        return False
+
+    ta, tb = (a.title or a.section_title or "").strip(), \
+             (b.title or b.section_title or "").strip()
+    if ta and tb:
+        oa, ob = _title_object_words(ta), _title_object_words(tb)
+        if oa and ob:
+            return oa == ob
+        return difflib.SequenceMatcher(None, ta.lower(), tb.lower()).ratio() >= 0.9
 
     fa, fb = _procedure_fingerprint(a), _procedure_fingerprint(b)
     if not fa or not fb:
@@ -4546,8 +5004,12 @@ def _build_user_prompt_auto(manual: ManualText, selected_text: str = "",
 Identify every piece of equipment in this manual and extract ALL preventive maintenance jobs.
 IMPORTANT:
 - One primary recurring action at one interval = ONE job. Do not split into sub-jobs.
-- If a task is mentioned at two intervals (e.g. "periodically, and also after each operating cycle"),
+- If one sentence gives a task two frequencies (e.g. "periodically, and also after each operating cycle"),
   use the most frequent interval and create ONE job only.
+- Every interval in a maintenance schedule or table is its own job — including rare overhaul /
+  long-life intervals such as 3000, 6000 and 12000 hours. A table of products or variants with their
+  own intervals (e.g. coolant types) gives one job per row and per required-maintenance action.
+- Do not merge separate jobs; the engineer combines jobs during review.
 - Conditional supplementary tasks (e.g. "if oil compressor, wash inside"; "if oil-free, check
   thickness") go in "damen_recommendation" of the primary job — they are NOT separate jobs.
 - If this document contains only product specifications with no maintenance procedures, return [].
@@ -4938,6 +5400,16 @@ def extract_pm_sections_auto(
                         section.figure_b64 = imgs
                         _manual_images_extracted += len(imgs)
 
+                    # Tables and drawings the procedure refers to (valve settings,
+                    # the P&ID and its valve/item list) — placed after the step
+                    # that refers to them, like a Damen job plan.
+                    section.tables = _anchor_to_steps(section.tasks, _clean_tables(item.get("tables")))
+                    for ref in _anchor_to_steps(section.tasks, _clean_figure_refs(item.get("figures"))):
+                        fig = _render_drawing_figure(_fig_doc, ref["page"])
+                        if fig:
+                            fig.update(caption=ref["caption"], after_step=ref["after_step"])
+                            section.figure_b64 = list(section.figure_b64) + [fig]
+
                     # Propagate source language so the frontend can flag non-English quotes.
                     section.source_language = manual.source_language
 
@@ -4954,6 +5426,24 @@ def extract_pm_sections_auto(
                     manual_sections.append(section)
             except Exception as e:
                 logger.warning(f"  Could not parse PM item: {e} | item: {item}")
+
+        # Drawings whose lettering is drawn as lines (outlined-text P&IDs) or
+        # scanned have an empty text layer, so the extraction above never saw
+        # them or their valve/item lists. Read them with vision and attach
+        # them to the jobs that use their item numbers (agent/drawings.py).
+        if _fig_doc is not None and any(
+                _drawings.section_mentions_drawing_items(s) for s in manual_sections):
+            try:
+                with _Heartbeat(_push, f"Reading drawings in {filename}"):
+                    _read = _drawings.read_textless_drawings(_fig_doc, manual_path, client, deploy)
+                if _read:
+                    _n = _drawings.attach_drawings(manual_sections, _read)
+                    logger.info("  Attached %d drawing(s) to %d job(s)", len(_read), _n)
+            except (CostLimitExceeded, ExtractionCancelled):
+                _close_quietly(_fig_doc)
+                raise
+            except Exception as exc:
+                logger.warning("  Drawing read skipped: %s", exc)
 
         _close_quietly(_fig_doc)
 

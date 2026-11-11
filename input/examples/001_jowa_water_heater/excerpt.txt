@@ -1,0 +1,87 @@
+[MANUAL: JOWA Manual Cal 2996 , 242602 .pdf]
+[PAGE 2]
+2.4 Process and instrument drawing (P&ID) 7
+4.2 Valve settings during normal operation 12
+4.3 Control cabinet 12
+5.1 Inspection and cleaning procedure 13
+
+[PAGE 10]
+(P&ID drawing — no text layer; valves V01-V08, T01, PI01, LS01 are drawn on the page)
+
+[PAGE 21]
+4.2 Valve settings during normal operation
+Valve no. Open Closed
+V01 CLOSED
+V02 OPEN
+V03 OPEN
+V04 CLOSED
+V05 OPEN
+See P&ID for more information.
+4.3 Control cabinet
+• Turn on the main switch S01 at the side of the control cabinet.
+• If the alarm is activated at power-up; Press SH07 “Alarm/reset”.
+• Turn the switch S02 to “Start”. (it will return to position “1” at release.)
+• Select number of heating elements. After an element has been
+switched on, it will keep the temperature at the pre-set value.
+This can be adjusted inside each heating element connection box.
+The temperature range is 30° - 85° C. Underneath the adjustment
+knob on each heating element there is a black push button to reset
+the overheating protection.
+To protect the elements from running dry, there is a level switch (LS01) that
+prevents activating of the elements when there is no water in the tank.
+• To restart after power loss or if the main switch has been switched
+off; Turn S02 to “start”.
+NOTE
+Before restarting, set the heater selector (S03) to “0”. After restart: select
+heating as required.
+• If a motor circuit breaker has tripped or the water level is too
+low in the tank, an alarm is initiated. Clear the fault and reset by
+pressing SH07 “Alarm/reset”.
+See Troubleshooting and Electrical drawings for more information.
+[TABLE DATA]
+[TABLE HEADER] Valve no. | Open | Closed
+Valve no.: V01 | CLOSED
+Valve no.: V02 | Open: OPEN
+Valve no.: V03 | Open: OPEN
+Valve no.: V04 | CLOSED
+Valve no.: V05 | Open: OPEN
+
+[PAGE 22]
+5 Maintenance and Service
+5.1 Inspection and cleaning procedure
+FREQUENCY – 2-3 TIMES PER YEAR
+1. Close all inlet/outlet valves.
+2. Drain the tanks completely, open the drain and air inlet valves.
+3. Remove the manhole covers.
+4. Check for foreign objects in the tanks, use a flashlight and
+inspection mirror. Remove by washing down with high pressure
+water.
+5. Check and clean the heating elements according to the heating
+elements manufactures “Maintenance and Cleaning” procedure.
+See– Immersion Heaters, for reference
+6. Fill the tanks with 50ppm chlorinated water for 60minutes.
+Back wash with clean fresh water to remove remaining chlorine.
+7. Close the drain valves, leave air inlet valves open.
+8. Open “COLD WATER INLET” valve, fill the system with fresh water.
+9. Close the air inlet valves when the water is in the same level.
+10. Open “COLD WATER INLET” and “HOT WATER TO
+CONSUMERS” valves.
+11. Set all valves according to – Valve settings during normal operation.
+12. Start the system, see – Control cabinet.
+
+[PAGE 34]
+Maintenance and Cleaning of Heating Elements
+operating in Water
+INSTRUCTION:
+1) Switch off the current to the unit, both to heating and control.
+2) Switch off the water and empty the unit.
+!ATTENTION: Hot water may remain in the unit!
+3) Disconnect the heating element.
+4) Put the heating element in a bucket with a detergent / de-calcifier e.g. acetic acid.
+Do not get the electric-terminals wet.
+5) Wait for the effect of the detergent / de-calcifier (from 30 min. to 4 hours depending on
+the quantity of calcium). To remove a thick layer of calcium / dirt we recommend a
+soft
+tool e.g. of wood.
+6) Rinse the heating element with clean water. Do not get the electric-terminals wet.
+7) Connect the heating element and the water and finally switch on the current.

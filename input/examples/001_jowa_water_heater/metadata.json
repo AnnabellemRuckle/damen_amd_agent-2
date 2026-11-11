@@ -1,0 +1,6 @@
+{
+  "equipment_class": "general",
+  "language": "en",
+  "structure": "numbered",
+  "source": "Engineer-approved job plan 341 - Examine-Clean Water Heater (JOWA Cal 2996). Table 2 'Description per valve/item' is added by the drawing reader (agent/drawings.py), so it is not in output.json."
+}

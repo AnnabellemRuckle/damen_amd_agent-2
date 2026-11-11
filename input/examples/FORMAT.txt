@@ -103,7 +103,8 @@ Use exactly these strings in output.json:
   "6 Month(s)"            "1 Year(s)"           "2 Year(s)"
   "Every 250 running hours"                     "Every 500 running hours"
   "Every 1000 running hours"                    "Every 2000 running hours"
-  "Every 4000 running hours"
+  "Every 3000 running hours"                    "Every 4000 running hours"
+  "Every 6000 running hours"                    "Every 12000 running hours"
   "As Required"
 
 

@@ -84,6 +84,31 @@ def weighted_job_accuracy(scores: dict) -> float:
     ("1000 running hours",         "Every 1000 running hours"),
     ("2000 running hours",         "Every 2000 running hours"),
     ("every 4000 rh",              "Every 4000 running hours"),
+    # Overhaul / coolant intervals — every row of the Cat coolant table
+    ("12000 hours or 6 years",     "Every 12000 running hours"),
+    ("12,000 hours or 6 years",    "Every 12000 running hours"),
+    ("6000 hours or 6 years",      "Every 6000 running hours"),
+    ("3000 hours or 3 years",      "Every 3000 running hours"),
+    ("3000 hours or 2 years",      "Every 3000 running hours"),
+    ("3000 hours or 1 year",       "Every 3000 running hours"),
+    ("every 6000 service hours",   "Every 6000 running hours"),   # Cat wording
+    ("every 3000 service hours",   "Every 3000 running hours"),
+    ("500 operating hours",        "Every 500 running hours"),
+    # One-time triggers stay one-time (they used to become "Every N")
+    ("First 500 running hours",    "First 500 running hours"),
+    ("Initial 500 hours",          "Initial 500 hours"),
+    # Maximo takes any whole number of days/months/years (Damen uses "4 Month(s)")
+    ("every 3 years",              "3 Year(s)"),
+    ("every 4 months",             "4 Month(s)"),
+    ("every 18 months",            "18 Month(s)"),
+    ("every 3 weeks",              "21 Day(s)"),
+    # "X times per year" → 12/X months, shortest end of a range (JOWA calorifier)
+    ("FREQUENCY – 2-3 TIMES PER YEAR", "4 Month(s)"),
+    ("2-3 times per year",         "4 Month(s)"),
+    ("twice a year",               "6 Month(s)"),
+    ("min. twice a year",          "6 Month(s)"),
+    ("4 times per year",           "3 Month(s)"),
+    ("once a year",                "1 Year(s)"),
     # Time-based
     ("daily",                      "1 Day(s)"),
     ("every day",                  "1 Day(s)"),

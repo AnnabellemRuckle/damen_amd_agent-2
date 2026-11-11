@@ -149,7 +149,11 @@ DURATION
 - EXCLUDE preparation time (ordering parts, gathering tools, isolating equipment).
 
 COMBINING / SPLITTING JOBS
-- Combine into ONE job: same equipment system + same interval + same maintenance level.
+- Extract every job SEPARATELY: one procedure at one interval. Do NOT merge jobs during
+  extraction. The Damen engineer combines jobs in the review screen (Damen rule: only same
+  equipment system + same interval + same maintenance level).
+- Every interval in a maintenance schedule or table is its own job, including rare overhaul /
+  long-life intervals (3000, 6000, 12000 running hours).
 - Always SPLIT: oil-change jobs from oil-sampling jobs, even when intervals match.
 - Potential Condition-Based Maintenance (CBM) tasks should be left as separate jobs.
 
@@ -219,16 +223,13 @@ DURATION  [Jobplan > Duration (2x)]
             The "(2x)" label means this value appears in both the Jobplan and
             the Master PM record — it must be valid for both contexts.
   Rules   :
-    • ONLY populate when the manual EXPLICITLY states a time
-      (e.g. "approximately 10 minutes", "allow 2 hours for this procedure").
-    • If the manual gives no time, leave this field EMPTY (""). An empty field
-      is far better than a fabricated value — a planner who sees "0.1 hours"
-      assumes it is real; a blank tells them to estimate themselves.
-    • Copy the stated value as-is: "30 minutes", "1.5 hours", "2 hours".
+    • When the manual states a time, copy it as-is: "30 minutes", "1.5 hours".
+    • Otherwise give the Damen planning estimate in whole hours (e.g. "4 hours"
+      for draining, opening, cleaning and refilling a water heater; "0.5 hours"
+      only for jobs clearly under an hour). The engineer confirms it in review.
     • Duration is from FIRST step to LAST step. Exclude pre-job prep (gathering
       tools, ordering parts, isolating equipment) and post-job cleanup.
-    • Never estimate from step count.
-  Format  : "X hours" or "X minutes" as stated in the source. Never a range.
+  Format  : "X hours" or "X minutes". Never a range.
 
 CLASSIFICATION  [Jobplan > Classification]
   Purpose : Safety/criticality label in Maximo.
@@ -324,9 +325,13 @@ INTERVAL  [Master PM > Interval]
     Calendar :  '1 Day(s)'   '2 Day(s)'   '7 Day(s)'   '14 Day(s)'
                 '1 Month(s)' '3 Month(s)' '6 Month(s)'
                 '1 Year(s)'  '2 Year(s)'
+                (any whole number works the same way: '4 Month(s)', '3 Year(s)')
     Running hours : 'Every 250 running hours'   'Every 500 running hours'
                     'Every 1000 running hours'  'Every 2000 running hours'
-                    'Every 4000 running hours'
+                    'Every 3000 running hours'  'Every 4000 running hours'
+                    'Every 6000 running hours'  'Every 12000 running hours'
+                    (3000 / 6000 / 12000 h are typical OEM overhaul and coolant-
+                    change intervals, e.g. Cat engines — always take each as its own job)
     Special :   'As Required'          (condition-based / no fixed interval)
                 'First 50 running hours' (or similar — initial/commissioning tasks)
   Mapping from manual language:
@@ -339,11 +344,17 @@ INTERVAL  [Master PM > Interval]
     "every 6 months" / "semi-annually" / "biannually"           → '6 Month(s)'
     "annually" / "yearly" / "every 12 months" / "every year"    → '1 Year(s)'
     "every 2 years" / "biennially"                              → '2 Year(s)'
+    any other "every N days / months / years"                   → 'N Day(s)' / 'N Month(s)' / 'N Year(s)'
+    "X times per year" (range → use the larger X)               → every 12/X months
+        e.g. "2-3 times per year" → '4 Month(s)'; "twice a year" → '6 Month(s)'
     "250 h" / "250h" / "250 operating hours" / "250 service h"  → 'Every 250 running hours'
     "500 h" / "500h" / "500 operating hours"                    → 'Every 500 running hours'
     "1000 h" / "1,000 h" / "1000h" / "1,000h"                  → 'Every 1000 running hours'
     "2000 h" / "2,000 h" / "2000h"                             → 'Every 2000 running hours'
+    "3000 h" / "3,000 h" / "3000 service hours"                → 'Every 3000 running hours'
     "4000 h" / "4,000 h" / "4000h"                             → 'Every 4000 running hours'
+    "6000 h" / "6,000 h" / "6000 service hours"                → 'Every 6000 running hours'
+    "12000 h" / "12,000 h" / "12000 service hours"             → 'Every 12000 running hours'
     "as required" / "when necessary" / "on condition" / none    → 'As Required'
   Additional rules:
     • If the manual gives a RANGE (e.g., "every 6 to 8 months") → use the SHORTEST end
@@ -377,16 +388,8 @@ PROCEDURE_TITLE  [Long description — top blue heading]
             and in the Maximo long-description field. Gives the reader immediate
             context before they start reading steps.
   Rules   :
-    • Action + object + clarifier. More descriptive than the Title field.
-    • Usually identical in meaning to Title but can be slightly longer.
-    • Use an action-noun phrase: verb followed by what is being done.
-    • Must clearly distinguish this job from others on the same equipment
-      (e.g., not just "Service Engine" when there are daily, 250h, and 1000h jobs).
-  Examples : "Drain Condensate from Air Separator"
-             "Inspect Shaft Seal for Wear and Leakage"
-             "Replace Fuel Oil Primary Filter Element"
-             "Lubricate Slewing Ring — Deck Crane"
-             "Test Overspeed Trip — Main Engine"
+    • Exactly the same text as the Title field (the Damen job plan repeats the
+      title as this heading), e.g. "Examine-Clean Water Heater".
 
 SAFETY_NOTES  [Long description — "Warning" section, conditional]
   Purpose : Job-specific hazards that the technician must be aware of BEFORE starting.
@@ -459,12 +462,14 @@ TASKS  [Long description — "Procedure" numbered list]
     • If the procedure is in a TABLE (common in maintenance schedule manuals),
       extract each relevant row as one task. When column headers add essential context,
       prefix the cell value: "Check oil pressure: 3.5 – 4.5 bar at full load"
-    • Preserve ALL figure and table references exactly as written in the manual:
-        "See Figure 4.2-B", "Refer to Table 7", "As shown in diagram on page 34"
-      These references are critical — the technician will look them up in the manual.
+    • Preserve figure and table references the technician must look up in the
+      manual ("See Figure 4.2-B"). When the figure/table is copied into the job
+      plan, refer to it by its job plan number instead ("Figure 1 & Table 1").
     • The DAMEN General Warning is added automatically to the top of the procedure.
       Do NOT include it in the tasks array.
-    • Do NOT include warning or caution sentences (those go in safety_notes/cautions).
+    • Warning / ATTENTION / caution lines printed BETWEEN the procedure steps stay
+      in the step they belong to (on a new line), word for word — they are not
+      moved to safety_notes/cautions or repeated there.
     • Do NOT invent steps. If the manual has 3 steps, output 3 steps — not 5.
     • For DLM jobs with no detailed OEM procedure, use the DLM boilerplate
       (see general rules) as the single task string.
